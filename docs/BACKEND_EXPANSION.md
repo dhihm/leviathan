@@ -1,0 +1,276 @@
+# Backend expansion: NVIDIA GPU and TPU
+
+Status: design draft, 2026-12-11. Nothing here is implemented yet.
+
+## Goal
+
+Leviathan targets Mac GPUs (Metal, Swift/Python) and Windows AMD GPUs
+(Vulkan, Rust). This document designs two more targets, NVIDIA GPUs and
+Google TPUs, without forking the model pipeline per backend. The design
+borrows the Forge concept proven in a larger serving system: declare model
+operations in a catalog, let per-device providers implement them, select
+implementations per shape bucket under a correctness gate, and seal the
+measured result into a reusable artifact.
+
+## Non-goals
+
+- No general-purpose tensor framework. The catalog covers only the ops the
+  supported model families actually lower to.
+- No dynamic-shape serving on TPU in the first slice. TPU programs are
+  static-shape by construction; buckets make that explicit.
+- No silent fallback. A provider that fails its gate is rejected with a
+  recorded reason, never quietly replaced at runtime.
+
+## Where Leviathan already is
+
+- `lev-ir` parses `lev-model-ir-1` graphs (single-v1 and ragged-v1 layouts)
+  with structural validation, op counts and layer segmentation.
+- `lev-forge` already derives bounded, deterministic schedule candidates
+  from measured `DeviceCaps`, with a stable baseline as candidate 0 and a
+  legality predicate per candidate (`schedule.rs`). Kernel emitters in
+  `ops.rs` produce GLSL for the Vulkan path.
+- The Mac path already runs the full loop: profile, bounded candidate
+  generation, correctness gate against a CPU oracle, measured selection,
+  model/hardware/toolchain-keyed artifacts.
+
+So the missing piece is not the Forge loop. It is a backend-neutral
+catalog layer between the IR and the emitters, so Metal, Vulkan, CUDA and
+TPU providers compete under the same gate instead of each owning a
+private lowering.
+
+## Design
+
+### Catalog ops
+
+A catalog op is a named, versioned operation with a typed signature:
+input/output dtypes, shape variables, state effects (KV cache, recurrent
+state), and the numerical contract (accumulation dtype, tolerance class).
+Examples from the current emitters: `rmsnorm`, `swiglu`, `attn_decode_paged`,
+`ssm_delta_batch`, `embed_q4k`, quantized matvec (`q4k`, `q6k`, `q8`).
+
+Lowering rewrites an IR graph into catalog ops. Fusion is a lowering rule
+(pattern rewrite), not a provider trick, so a fused op is visible to every
+backend and to the gate.
+
+### Providers
+
+A provider implements a subset of the catalog for one device family:
+
+| Provider | Language | First slice |
+| :--- | :--- | :--- |
+| Metal | MSL via Swift | existing, re-expressed as catalog provider |
+| Vulkan | GLSL via Rust | existing `lev-forge` emitters |
+| CUDA | PTX emission + driver API FFI, or Triton prototype first | quantized matvec, rmsnorm, attention decode |
+| TPU | Pallas/JAX (Python) | bf16 dense, rmsnorm, attention; no GGUF quant kernels initially |
+
+Each provider declares: supported ops, legal buckets, candidate schedules
+(bounded and deterministic, baseline first, as `lev-forge` already does),
+and its emitter. Legality is a pure function of shape and measured device
+caps.
+
+The no-third-party-dependencies rule in `ARCHITECTURE.md` is a real
+constraint for CUDA: hand-written PTX plus direct `libcuda` FFI keeps the
+rule, at the cost of more emitter work. A Triton prototype in Colab is the
+cheap way to validate the catalog boundary before paying that cost. This
+is an open decision, listed below.
+
+TPU has no Rust path worth taking; the provider is Python (JAX/Pallas) and
+consumes the same serialized catalog program the other providers consume.
+That makes the catalog program format a cross-language contract, versioned
+like `lev-model-ir-1`.
+
+### Buckets
+
+A bucket is a finite shape domain: batch/column count, context length
+class, past-length class. Providers are qualified per bucket, exactly as
+decode captures are selected per past length in the reference design.
+Serving picks the sealed program for the request's bucket; a request
+outside every sealed bucket is rejected or routed to a declared eager
+path, never silently run on a mismatched program.
+
+### Gate and sealing
+
+For each (catalog program, provider, bucket):
+
+1. Generate bounded candidates (baseline first).
+2. Run each candidate against the CPU oracle (`lev-cpu` / scalar backend)
+   on recorded fixtures; reject on tolerance, NaN, or state mismatch.
+3. Measure survivors on the actual device; select by measured time.
+4. Seal: artifact identity is a hash over model identity, catalog program,
+   provider version, device caps, bucket and toolchain. A sealed artifact
+   is reused only when every input matches; any change forces a rebuild.
+
+Rejection reasons are recorded in the artifact manifest, so "why is this
+op slow on this device" is answerable from data, not folklore.
+
+### Validation harness (Colab)
+
+Colab (Google AI Ultra) provides both NVIDIA GPUs and TPUs, which makes it
+the validation lab for the two new providers before any local hardware
+exists:
+
+- Golden fixtures: PyTorch CUDA reference outputs for catalog ops and for
+  whole-model logits on a small checkpoint.
+- CUDA provider: run candidate kernels on T4/L4/A100/H100 class devices,
+  gate against fixtures, record timings per bucket.
+- TPU provider: run Pallas/JAX programs on TPU v5e/v6e, same fixtures,
+  same gate.
+- Background execution for long qualification sweeps; results return as
+  manifests, not notebook state.
+
+Colab numbers qualify correctness and relative candidate ranking. They do
+not substitute for on-device performance claims, the same caveat the
+README already applies to single-device measurements.
+
+## Phased plan
+
+- **M0 — Catalog extraction.** Name the catalog ops the Vulkan emitters
+  already implement, write their signatures and tolerance classes, and
+  express the Vulkan provider against the catalog with zero behavior
+  change. Gate: existing checks and benchmarks unchanged.
+- **M1 — CUDA prototype in Colab.** Triton implementations of quantized
+  matvec, rmsnorm and attention decode, gated against PyTorch fixtures on
+  a Colab NVIDIA GPU. Decides the PTX-vs-Triton question with data.
+- **M2 — TPU prototype in Colab.** Pallas/JAX bf16 dense + rmsnorm +
+  attention for one small model, static buckets, same fixture gate.
+- **M3 — Sealed artifacts for new providers.** Manifest, identity hash,
+  rejection records; serving selects by bucket.
+- **M4 — Whole-model parity.** One lightweight model end to end on CUDA
+  and on TPU, logits gated against the reference, then measured against
+  llama.cpp (CUDA) and a JAX baseline (TPU).
+
+## Open decisions
+
+1. CUDA: hand-written PTX + driver FFI (keeps no-dependency rule) vs
+   Triton (faster to build, Python runtime dependency).
+2. Quantization on TPU: bf16-only first slice, or int8 weight-only via
+   Pallas from the start?
+3. Catalog program format: extend `lev-model-ir-1` JSON, or a separate
+   versioned format shared with the Python TPU provider?
+4. Does the Mac/Swift path adopt the catalog in M0, or only Rust first?
+
+## Risks
+
+- Catalog too coarse: fusion opportunities differ per backend; if fusion
+  lives only in lowering, a backend may lose its best kernel. Mitigation:
+  providers may declare fused catalog ops as candidates, gated like any
+  other.
+- TPU shape rigidity: ragged batching does not map; TPU serving is
+  bucket-padded batching, with padding waste measured per bucket.
+- Quantized formats (Q4_K etc.) are GGUF-specific; CUDA can reuse them,
+  TPU likely wants a different weight layout, so weight materialization
+  becomes per-provider work with its own gate.
+
+## Revision after GLM-5.4 review (2026-12-11)
+
+An independent review (GLM-5.4 via Codex, read-only over this checkout)
+found the draft's premise partly wrong. Verified corrections:
+
+- A catalog already exists and is Vulkan-shaped: `KOp` in
+  `rust/crates/lev-model/src/lower.rs` (`NormQuant`, `Quant`, `Matvec`
+  define int8-activation x GGUF-weight matvec; `Slot` names Vulkan
+  buffers). M0's source is `lower.rs`, not `ops.rs`. The catalog must
+  separate three axes: op semantics x numerics profile x weight layout.
+- TPU's unit of work is the whole decode step (one `jax.jit` with donated
+  state), not per-op dispatch. The TPU provider consumes a step program;
+  the catalog contract must allow both granularities.
+- The Rust serving path has no selection loop: `derive` runs only in CLI
+  sweeps and `GpuModel::open_with` uses hand-picked schedule constants.
+  Add M0.5: wire measured selection into `GpuModel`, or declare the
+  constants sealed. Also remove the silent IR-to-hand-written fallback,
+  which contradicts the no-silent-fallback non-goal.
+- Sealing identity must include the selected candidate, gate/tolerance
+  version, weight layout and numerics profile, with a load-time content
+  digest as truth and identity only as lookup key. Per-provider weight
+  materialization must be hashed; the path-keyed model digest is not
+  sufficient once weights are transformed.
+- Buckets are provider-declared (CUDA loops over past length, TPU pads).
+  Make the bucket table explicit; today `BATCH_SIZES = [1,2,4,8,64]` and
+  the kernel index set disagree.
+
+Decisions adopted from the review:
+
+1. CUDA: Triton as an offline compiler to PTX/CUBIN, loaded via `libcuda`
+   FFI from Rust; hand-written PTX only for outliers (SSM recurrences).
+   Rule restated as "no runtime third-party dependencies". M1 compares
+   Triton-PTX against llama.cpp kernels per op with a numeric go/no-go,
+   and pins TF32 off in golden fixtures.
+2. TPU: bf16 for the portability prototype on a model that fits one chip;
+   int8 weight-only is the first real config (decode is bandwidth-bound,
+   and the 9B probe at ~18 GB bf16 exceeds one v5e/v6e chip).
+3. Separate canonical `lev-catalog-1` format, derived from the IR, with
+   bucket-resolved shapes/dtypes and bf16/int8 fixture support.
+4. M0 is Rust-only, op list derived from both lowerings; Swift adopts
+   after M1 proves the boundary. Parity mechanism: extend `steps_equal`
+   to catalog-lowered streams for every column count.
+
+Plan changes: whole-model parity precedes sealing per provider (per-op
+gates miss error accumulation and state drift); M3 splits qualification
+manifests (producible in Colab) from sealed servable artifacts (need the
+target device); selection keeps the baseline unless the measured gain
+exceeds a margin. TPU is reframed as a portability proof until a Cloud
+TPU serving bridge is a line item, since it conflicts with the
+everything-local product rule; CUDA is the primary new backend.
+
+## Revision after Kimi review (2026-12-11)
+
+Second independent review (Kimi kimi-for-coding; k3.1-pro disconnected
+twice on this prompt). Agreements with the GLM review, now treated as
+settled: separate canonical catalog format; qualification manifest
+distinct from sealed artifact; whole-model parity before sealing;
+artifact identity covers selected candidate, exact/materialized weights,
+gate and fixture versions, compiler/driver identity; TPU is an
+execution-model translation (paged KV, ragged batching, recurrent state),
+not another emitter.
+
+Additions adopted:
+
+- Keep the canonical program unfused; candidates may fuse internally
+  under the same input/output/state contract. Provider-only fused
+  catalog ops fragment the common program.
+- Catalog signatures must specify layouts/strides, padding and mask
+  semantics, aliasing and state mutation, not only dtypes and tolerance.
+- M0 also delivers the program format, op contracts, generic
+  provider/candidate interface, negative conformance tests and manifest
+  schema, with numerical/performance noise bounds for "unchanged".
+- M1/M2 need a complete target-model op inventory (embedding, RoPE, KV
+  append, prefill and decode attention, final norm, LM head, SSM ops)
+  and incremental whole-model smoke tests, not decode kernels only.
+- Measured selection needs warm-up, repeats, deterministic tie-breaking;
+  compile time recorded separately. An out-of-bucket eager path must
+  itself be declared and qualified.
+
+Remaining disagreement: Kimi wants Metal included in M0 via a thin
+adapter as a check against a Vulkan-centric abstraction; GLM wants
+Rust-only M0 with the op list derived from both lowerings. Compromise:
+derive the op list from both lowerings and run Metal conformance
+fixtures against the catalog spec in M0, without rewriting Swift.
+
+## Free-tier Colab probe (2026-12-11)
+
+Korean Google AI Ultra accounts currently show 0 compute units (KR is
+missing from Colab's eligible-countries config), so premium GPUs are
+rejected. The free pool still provisions T4 and TPU v5e, which is enough
+for M1/M2 prototypes. Measured with the official Colab CLI, TF32 off:
+
+- T4 (torch 2.14.1+cu130, Triton 3.8.0 available): eager rmsnorm
+  62-67 us across (1,2048)/(8,2048)/(32,4096), max abs error vs float64
+  oracle ~1e-6. fp32 matvec 4096x2048: B=1 138 us (243 GB/s), B=8
+  313 us, B=32 287 us.
+- TPU v5e (jax 0.11.2): jit rmsnorm bf16 43-58 us; bf16 matvec
+  4096x2048: B=1 57 us (296 GB/s), B=8 56 us, B=32 74 us.
+
+Both backends show a ~55-65 us dispatch floor on small ops, confirming
+the review point that per-op dispatch cannot be the TPU execution model
+and that fused/step-level programs are where the time is.
+
+## M0 first slice + Triton probe (2026-12-11)
+
+- New `lev-catalog` crate: `Op` (10 ops), `Numerics`, `WeightLayout`,
+  `Bucket`/`BatchLayout`, `Program` validation and op inventory; 5 unit
+  tests pass. Inventory and KOp/Swift mapping in `docs/CATALOG.md`. No
+  provider consumes it yet; zero behavior change.
+- Triton rmsnorm on free T4 vs eager PyTorch (TF32 off): 2.3-2.7x at
+  decode shapes (24.7-26.2 us vs 59.9-67.6 us), 3.54x at (512,4096),
+  max abs error <= 1.9e-6. The fused single-launch form is the right
+  catalog candidate shape; dispatch floor still dominates at B=1.

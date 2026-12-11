@@ -1,0 +1,300 @@
+//! Backend-neutral catalog for Leviathan Forge providers (`lev-catalog-1`).
+//!
+//! The Vulkan lowering (`lev-model::lower::KOp`) already is a catalog, but a
+//! Vulkan-shaped one: its matvec is defined as int8 activation x GGUF
+//! weight and its operands are named GPU buffers. This crate separates the
+//! three axes that were fused there, so Metal, Vulkan, CUDA and TPU
+//! providers can be qualified under one gate:
+//!
+//! 1. **Op semantics** ([`Op`]): what is computed, including state effects.
+//! 2. **Numerics profile** ([`Numerics`]): activation/accumulation dtypes
+//!    and the tolerance class the correctness gate enforces.
+//! 3. **Weight layout** ([`WeightLayout`]): how weights are materialized
+//!    for a provider. Materialization is per-provider work and its output
+//!    is hashed into artifact identity; it is not part of op semantics.
+//!
+//! A [`Bucket`] is a finite shape domain a provider is qualified for.
+//! Buckets are provider-declared: CUDA loops over past length, TPU pads to
+//! a static program. Serving selects a sealed program by bucket; a request
+//! outside every sealed bucket is an error or a declared, qualified eager
+//! path, never a silent substitution.
+//!
+//! This crate is types and validation only. Emitters, candidate derivation
+//! and the gate stay in the provider crates (`lev-forge` for Vulkan).
+
+/// Catalog format identifier, versioned like `lev-model-ir-1`.
+pub const FORMAT: &str = "lev-catalog-1";
+
+/// One catalog operation: semantics only, no numerics or layout baked in.
+///
+/// Names are stable strings in the serialized program; renaming a variant
+/// is a format change. Fused forms (e.g. norm+quantize) are lowering
+/// results, visible to every provider; a provider may additionally fuse
+/// internally under the same input/output/state contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Op {
+    /// Token embedding into the residual stream.
+    Embed,
+    /// Optional residual add, then RMS norm. Produces the normalized
+    /// hidden state; quantization for a following matvec is a numerics
+    /// choice of the consumer, not part of this op.
+    RmsNorm,
+    /// `out = W * x` for one weight tensor. Weight encoding is
+    /// [`WeightLayout`]; activation encoding is [`Numerics`].
+    Matvec,
+    /// SwiGLU gating of gate/up projections.
+    Swiglu,
+    /// Causal depthwise convolution over recurrent state (SSM layers).
+    SsmConv,
+    /// L2 normalization (and scaling) of q/k heads after convolution.
+    SsmQkNorm,
+    /// Gated delta rule step with decay/beta gates and gated RMS norm.
+    /// Mutates recurrent state.
+    SsmDelta,
+    /// q/k norms, RoPE, and the KV cache write. Mutates KV state.
+    AttnPrep,
+    /// Attention over KV state followed by the output gate.
+    AttnDecode,
+    /// Greedy token and margin of the logits (serving epilogue).
+    Argmax,
+}
+
+impl Op {
+    /// Stable serialized name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Op::Embed => "embed",
+            Op::RmsNorm => "rmsnorm",
+            Op::Matvec => "matvec",
+            Op::Swiglu => "swiglu",
+            Op::SsmConv => "ssm_conv",
+            Op::SsmQkNorm => "ssm_qk_norm",
+            Op::SsmDelta => "ssm_delta",
+            Op::AttnPrep => "attn_prep",
+            Op::AttnDecode => "attn_decode",
+            Op::Argmax => "argmax",
+        }
+    }
+
+    /// Whether the op mutates serving state (KV cache or recurrent state).
+    /// State-mutating ops need aliasing/mutation order in their contract
+    /// and whole-program qualification, not only op fixtures.
+    pub fn mutates_state(self) -> bool {
+        matches!(self, Op::SsmConv | Op::SsmDelta | Op::AttnPrep)
+    }
+
+    /// Every op, for inventory/conformance checks.
+    pub const ALL: [Op; 10] = [
+        Op::Embed,
+        Op::RmsNorm,
+        Op::Matvec,
+        Op::Swiglu,
+        Op::SsmConv,
+        Op::SsmQkNorm,
+        Op::SsmDelta,
+        Op::AttnPrep,
+        Op::AttnDecode,
+        Op::Argmax,
+    ];
+}
+
+/// How a batch of columns is laid out for stateful ops. This is part of
+/// the bucket, not the op: the same `attn_decode` semantics run over a
+/// single sequence, a ragged multi-sequence batch, a paged KV pool, or a
+/// padded static program (TPU).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BatchLayout {
+    Single,
+    Ragged,
+    Paged,
+    /// Static padded shapes with masks (TPU step programs).
+    PaddedStatic,
+}
+
+/// Activation/accumulation numerics and the gate tolerance class.
+///
+/// The tolerance class is named, not a bare float, so a gate change is a
+/// versioned decision recorded in the qualification manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Numerics {
+    pub activation: Dtype,
+    pub accumulation: Dtype,
+    pub tolerance: Tolerance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Dtype {
+    F32,
+    F16,
+    Bf16,
+    /// Per-group int8 activation quantization (the current Vulkan path).
+    Int8Grouped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Tolerance {
+    /// Bitwise or near-bitwise against the CPU oracle.
+    Exact,
+    /// One ULP of the activation dtype (e.g. bf16 1-ULP atol).
+    OneUlp,
+    /// Bounded relative error, for quantized paths.
+    Quantized,
+}
+
+/// How weights are materialized for a provider. The materialized bytes are
+/// hashed; two providers sharing an op do not share a layout by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WeightLayout {
+    /// GGUF block formats as stored (Q4_K, Q6_K, Q8_0, ...).
+    GgufBlocks,
+    /// Dequantized bf16, row-major.
+    Bf16RowMajor,
+    /// Int8 weight-only with per-channel/group scales.
+    Int8WeightOnly,
+    /// Provider-specific tiled layout; the provider names and versions it
+    /// in its manifest.
+    ProviderTiled,
+}
+
+/// A finite shape domain a provider is qualified for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Bucket {
+    /// Column count (tokens per step: batch x speculative width).
+    pub columns: u32,
+    pub layout: BatchLayout,
+    /// Past-length class upper bound; `None` means the provider loops
+    /// over arbitrary past length inside one program.
+    pub max_past: Option<u32>,
+}
+
+impl Bucket {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.columns == 0 {
+            return Err("bucket columns must be positive".into());
+        }
+        if self.layout == BatchLayout::PaddedStatic && self.max_past.is_none() {
+            return Err("padded-static buckets must declare a past-length bound".into());
+        }
+        if self.max_past == Some(0) {
+            return Err("bucket max_past must be positive when declared".into());
+        }
+        Ok(())
+    }
+
+    /// Whether a request with `columns` and `past` fits this bucket.
+    /// Column count must match exactly: programs are shape-specialized.
+    pub fn contains(&self, columns: u32, past: u32) -> bool {
+        self.columns == columns && self.max_past.map_or(true, |m| past <= m)
+    }
+}
+
+/// One node of a catalog program: an op under a numerics profile, reading
+/// a named weight in a declared layout (when it has one).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Node {
+    pub op: Op,
+    pub numerics: Numerics,
+    pub weight: Option<(String, WeightLayout)>,
+    pub layer: Option<usize>,
+}
+
+impl Node {
+    pub fn validate(&self) -> Result<(), String> {
+        let needs_weight = matches!(self.op, Op::Embed | Op::RmsNorm | Op::Matvec | Op::SsmConv);
+        if needs_weight && self.weight.is_none() {
+            return Err(format!("catalog op {} requires a weight", self.op.name()));
+        }
+        if let Some((name, _)) = &self.weight {
+            if name.is_empty() {
+                return Err(format!("catalog op {} has an empty weight name", self.op.name()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A catalog program for one bucket. Canonical serialization and hashing
+/// are the next M0 step; this type is the in-memory contract providers
+/// and the gate agree on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    pub bucket: Bucket,
+    pub nodes: Vec<Node>,
+}
+
+impl Program {
+    pub fn validate(&self) -> Result<(), String> {
+        self.bucket.validate()?;
+        if self.nodes.is_empty() {
+            return Err("catalog program has no nodes".into());
+        }
+        self.nodes.iter().try_for_each(Node::validate)
+    }
+
+    /// Ops used, sorted by name, for provider coverage checks: a provider
+    /// must declare every op here or the program is not qualified on it.
+    pub fn op_inventory(&self) -> Vec<&'static str> {
+        let mut names: Vec<&'static str> = self.nodes.iter().map(|n| n.op.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn numerics() -> Numerics {
+        Numerics { activation: Dtype::Int8Grouped, accumulation: Dtype::F32, tolerance: Tolerance::Quantized }
+    }
+
+    #[test]
+    fn op_names_are_unique_and_stable() {
+        let mut names: Vec<&str> = Op::ALL.iter().map(|o| o.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), Op::ALL.len());
+    }
+
+    #[test]
+    fn padded_static_bucket_needs_past_bound() {
+        let b = Bucket { columns: 8, layout: BatchLayout::PaddedStatic, max_past: None };
+        assert!(b.validate().is_err());
+        let b = Bucket { max_past: Some(4096), ..b };
+        assert!(b.validate().is_ok());
+        assert!(b.contains(8, 4096));
+        assert!(!b.contains(8, 4097));
+        assert!(!b.contains(4, 128));
+    }
+
+    #[test]
+    fn looping_bucket_accepts_any_past() {
+        let b = Bucket { columns: 1, layout: BatchLayout::Paged, max_past: None };
+        assert!(b.validate().is_ok());
+        assert!(b.contains(1, 1_000_000));
+    }
+
+    #[test]
+    fn weightless_matvec_is_rejected() {
+        let n = Node { op: Op::Matvec, numerics: numerics(), weight: None, layer: Some(0) };
+        assert!(n.validate().is_err());
+    }
+
+    #[test]
+    fn program_inventory_dedups() {
+        let w = |s: &str| Some((s.to_string(), WeightLayout::GgufBlocks));
+        let p = Program {
+            bucket: Bucket { columns: 1, layout: BatchLayout::Single, max_past: None },
+            nodes: vec![
+                Node { op: Op::Embed, numerics: numerics(), weight: w("token_embd"), layer: None },
+                Node { op: Op::RmsNorm, numerics: numerics(), weight: w("blk.0.attn_norm"), layer: Some(0) },
+                Node { op: Op::Matvec, numerics: numerics(), weight: w("blk.0.attn_q"), layer: Some(0) },
+                Node { op: Op::Matvec, numerics: numerics(), weight: w("blk.0.attn_k"), layer: Some(0) },
+                Node { op: Op::Argmax, numerics: numerics(), weight: None, layer: None },
+            ],
+        };
+        assert!(p.validate().is_ok());
+        assert_eq!(p.op_inventory(), ["argmax", "embed", "matvec", "rmsnorm"]);
+    }
+}
