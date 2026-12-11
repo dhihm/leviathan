@@ -23,6 +23,7 @@
 //! and the gate stay in the provider crates (`lev-forge` for Vulkan).
 
 pub mod canonical;
+pub mod provider;
 
 /// Catalog format identifier, versioned like `lev-model-ir-1`.
 pub const FORMAT: &str = "lev-catalog-1";
