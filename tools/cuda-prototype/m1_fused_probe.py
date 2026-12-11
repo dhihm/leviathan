@@ -1,17 +1,23 @@
-"""M1 step 3: word-loaded q4 matvec and norm-strategy comparison for fused rmsnorm+q4.
+"""M1 step 3: word-loaded and row-blocked q4 matvec plus norm-strategy comparison.
 
 Baselines from the previous free-Colab T4 run (TF32 off, Triton 3.8):
   q4 matvec 4096x4096, byte loads, BLOCK_K=1024 ... 110.2 us = 95.2 GB/s
   rmsnorm+q4 fused, norm recomputed per row .. 364.9 us vs 210.4 us unfused
   multi-head attn decode, 32 heads, past 4096 .. 484.5 us vs 557.1 us eager
 
-Two hypotheses, both measured here instead of assumed:
+Three hypotheses, all measured here instead of assumed:
   1. byte-granular weight loads are what cap q4 at 95 GB/s. Viewing the same
      packed bytes as int32 gives 8 nibbles per load and a vectorizable access.
   2. the fused form lost because every row program recomputed sum(x^2), not
      because fusion is wrong. A one-program kernel writes inv_rms to a scalar
      buffer and the matvec programs read it, which drops the duplicated 67 MB
      activation pass and never materializes xn.
+  3. with word loads in place, one row per program is the limiter: each
+     program streams only 2 KB of weights and re-reads the 16 KB activation
+     row from L2, so 4096 programs generate 67 MB of L2 traffic per matvec.
+     A row-blocked program computes ROWS_PER_PROGRAM rows against one shared
+     activation tile, cutting activation traffic by that factor and
+     lengthening the per-program weight stream by the same factor.
 
 Every candidate is gated against a float64 oracle before it is timed; the
 manifest records the sweep, the per-schedule effective weight bandwidth and
@@ -72,6 +78,35 @@ def q4_matvec_words_kernel(w_ptr, s_ptr, x_ptr, y_ptr, K,
         xv = tl.load(x_ptr + cols)
         acc += tl.sum(tl.sum(nv * sc * xv, axis=1), axis=0)
     tl.store(y_ptr + row, acc)
+
+
+@triton.jit
+def q4_matvec_words_rows_kernel(w_ptr, s_ptr, x_ptr, y_ptr, K,
+                                GROUP: tl.constexpr, BLOCK_WORDS: tl.constexpr,
+                                ROWS_PER_PROGRAM: tl.constexpr):
+    """Row-blocked, word-loaded q4 matvec: several output rows per program.
+
+    The activation tile is loaded once per k-step and broadcast across the
+    ROWS_PER_PROGRAM rows; each row keeps its own packed-word tile and scales.
+    Weight traffic is unchanged (every row has distinct weights) but the
+    activation is read 1/ROWS_PER_PROGRAM as often, and the per-program
+    weight stream is ROWS_PER_PROGRAM times longer.
+    """
+    row0 = tl.program_id(0) * ROWS_PER_PROGRAM
+    row_ids = row0 + tl.arange(0, ROWS_PER_PROGRAM)
+    word_stride = K // 8
+    offs_w = tl.arange(0, BLOCK_WORDS)
+    nib = tl.arange(0, 8)
+    cols2d = offs_w[:, None] * 8 + nib[None, :]
+    acc = tl.zeros([ROWS_PER_PROGRAM], dtype=tl.float32)
+    for k0 in range(0, word_stride, BLOCK_WORDS):
+        cols = k0 * 8 + cols2d
+        xv = tl.load(x_ptr + cols)                      # [BLOCK_WORDS, 8], shared
+        packed = tl.load(w_ptr + row_ids[:, None] * word_stride + k0 + offs_w[None, :])
+        nv = ((packed[:, :, None] >> (nib[None, None, :] * 4)) & 0xF).to(tl.float32) - 8.0
+        sc = tl.load(s_ptr + row_ids[:, None, None] * (K // GROUP) + (cols // GROUP)[None, :, :])
+        acc += tl.sum(tl.sum(nv * sc * xv[None, :, :], axis=2), axis=1)
+    tl.store(y_ptr + row_ids, acc)
 
 
 @triton.jit
@@ -213,6 +248,7 @@ xn = torch.empty(k, device="cuda")                        # only the unfused bas
 inv_buf = torch.empty(1, device="cuda", dtype=torch.float32)
 y_byte = torch.empty(rows, device="cuda")
 y_word = torch.empty(rows, device="cuda")
+y_rows = torch.empty(rows, device="cuda")
 y_recompute = torch.empty(rows, device="cuda")
 y_prenorm = torch.empty(rows, device="cuda")
 
@@ -244,6 +280,13 @@ def word_matvec(block_words, num_warps):
                                     GROUP=GROUP, BLOCK_WORDS=block_words,
                                     num_warps=num_warps)
     return y_word
+
+
+def word_rows_matvec(rpp, block_words, num_warps):
+    q4_matvec_words_rows_kernel[(rows // rpp,)](packed_words, scales, x, y_rows, k,
+                                                 GROUP=GROUP, BLOCK_WORDS=block_words,
+                                                 ROWS_PER_PROGRAM=rpp, num_warps=num_warps)
+    return y_rows
 
 
 def unfused_byte():
@@ -305,6 +348,38 @@ print(f"best words: BLOCK_WORDS={best_bw} num_warps={best_warps} "
       f"{best_ns/1000:.1f}us eff_bw={weight_bytes/best_ns:.1f}GB/s "
       f"({byte_ns[1024]/best_ns:.2f}x vs bytes@1024)")
 g_word = gate("q4_matvec_words", word_matvec(best_bw, best_warps).clone(), ref_plain64, REL_TOL)
+
+# --------------------------------- row-blocked word sweep (hypothesis 3)
+print(f"{'ROWS':>5} {'BLOCK_WORDS':>11} {'warps':>5} {'us':>9} {'GB/s':>7} "
+      f"{'%peak':>6} {'x_vs_1row':>9} {'gate':>5}")
+row_sweep = []
+row_best = None
+for rpp in (2, 4, 8, 16):
+    for bw in (16, 32, 64, 128):
+        for warps in (1, 2, 4, 8):
+            if rpp * bw < 32 * warps:            # fewer words than lanes: idled lanes
+                continue
+            if rpp * bw * 8 > 32 * warps * 32:  # >32 fp32/lane in the [R,BW,8] tile: spills
+                continue
+            ns = bench(lambda rpp=rpp, bw=bw, warps=warps: word_rows_matvec(rpp, bw, warps))
+            gbps = weight_bytes / ns
+            rel, _ = err_pair(word_rows_matvec(rpp, bw, warps).clone(), ref_plain64)
+            ok = rel <= REL_TOL
+            row_sweep.append({"rows_per_program": rpp, "block_words": bw, "num_warps": warps,
+                              "median_ns": ns, "effective_gbps": round(gbps, 1),
+                              "rel_err": round(rel, 9), "gate_pass": ok})
+            print(f"{rpp:>5} {bw:>11} {warps:>5} {ns/1000:>9.1f} {gbps:>7.1f} "
+                  f"{gbps/(PEAK_BPS/1e9)*100:>6.0f} {best_ns/ns:>8.2f}x "
+                  f"{'PASS' if ok else 'FAIL':>5}")
+            if row_best is None or ns < row_best[0]:
+                row_best = (ns, rpp, bw, warps)
+row_ns, row_rpp, row_bw, row_warps = row_best
+print(f"best row-blocked: ROWS_PER_PROGRAM={row_rpp} BLOCK_WORDS={row_bw} "
+      f"num_warps={row_warps} {row_ns/1000:.1f}us eff_bw={weight_bytes/row_ns:.1f}GB/s "
+      f"({best_ns/row_ns:.2f}x vs one-row words, "
+      f"{weight_bytes/row_ns/(PEAK_BPS/1e9)*100:.0f}% peak)")
+g_rows = gate("q4_matvec_words_rows", word_rows_matvec(row_rpp, row_bw, row_warps).clone(),
+              ref_plain64, REL_TOL)
 
 # ------------------------------------------- fused variants (hypothesis 2)
 NORM_BLOCK = min(1024, k)
@@ -395,7 +470,7 @@ print(f"attn_decode_mh: eager={e_ns/1000:.1f}us triton={t_ns/1000:.1f}us "
 fused_max_abs = max(g_rec["max_abs"], g_pre["max_abs"])
 manifest = {
     "format": "lev-manifest-1", "provider": "cuda-triton-prototype",
-    "provider_version": "m1-fused-2", "device": torch.cuda.get_device_name(0),
+    "provider_version": "m1-fused-3", "device": torch.cuda.get_device_name(0),
     "torch_version": torch.__version__, "triton_version": triton.__version__,
     "gate_version": "gate-2-float64-oracle", "relative_tolerance": REL_TOL,
     "fixture_digest": hashlib.sha256(b"m1-fused-seed-0").hexdigest(),
@@ -422,6 +497,14 @@ manifest = {
              entry(0, "eager-pytorch", e_ns, g_attn_eager["pass"], kv_bytes / e_ns),
              entry(1, "triton", t_ns, g_attn["pass"], kv_bytes / t_ns),
          ]},
+        {"op": "matvec_q4",
+         "max_abs_err": round(g_rows["max_abs"], 9),
+         "rows_per_program": row_rpp, "block_words": row_bw, "num_warps": row_warps,
+         "results": [
+             entry(0, "triton-words-row-blocked", row_ns, g_rows["pass"],
+                   weight_bytes / row_ns),
+         ],
+         "row_sweep": row_sweep},
     ],
 }
 print("MANIFEST_JSON_BEGIN")
