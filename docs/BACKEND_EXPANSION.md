@@ -1,6 +1,6 @@
 # Backend expansion: NVIDIA GPU and TPU
 
-Status: design draft, 2026-12-11. Nothing here is implemented yet.
+Status: design draft; M0 first slice implemented in `lev-catalog` (types only, no provider consumes it yet).
 
 ## Goal
 

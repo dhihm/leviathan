@@ -188,25 +188,56 @@ impl Bucket {
     }
 }
 
+/// A named weight input of a catalog node. Roles are op-specific
+/// (`"weight"`, `"q_norm"`, `"dt_bias"`, ...): several ops take more than
+/// one tensor, and role names keep that contract explicit instead of
+/// positional.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeightRef {
+    pub role: String,
+    pub name: String,
+    pub layout: WeightLayout,
+}
+
 /// One node of a catalog program: an op under a numerics profile, reading
-/// a named weight in a declared layout (when it has one).
+/// named weights in declared layouts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
     pub op: Op,
     pub numerics: Numerics,
-    pub weight: Option<(String, WeightLayout)>,
+    pub weights: Vec<WeightRef>,
     pub layer: Option<usize>,
+}
+
+impl Op {
+    /// Weight roles this op requires. Extra roles are rejected: a
+    /// misspelled role is a lowering bug, not an extension point.
+    pub fn weight_roles(self) -> &'static [&'static str] {
+        match self {
+            Op::Embed | Op::RmsNorm | Op::Matvec | Op::SsmConv => &["weight"],
+            Op::SsmDelta => &["dt_bias", "a", "norm"],
+            Op::AttnPrep => &["q_norm", "k_norm"],
+            Op::Swiglu | Op::SsmQkNorm | Op::AttnDecode | Op::Argmax => &[],
+        }
+    }
 }
 
 impl Node {
     pub fn validate(&self) -> Result<(), String> {
-        let needs_weight = matches!(self.op, Op::Embed | Op::RmsNorm | Op::Matvec | Op::SsmConv);
-        if needs_weight && self.weight.is_none() {
-            return Err(format!("catalog op {} requires a weight", self.op.name()));
+        let required = self.op.weight_roles();
+        for role in required {
+            match self.weights.iter().filter(|w| &w.role == role).count() {
+                1 => {}
+                0 => return Err(format!("catalog op {} is missing weight role {role}", self.op.name())),
+                _ => return Err(format!("catalog op {} repeats weight role {role}", self.op.name())),
+            }
         }
-        if let Some((name, _)) = &self.weight {
-            if name.is_empty() {
-                return Err(format!("catalog op {} has an empty weight name", self.op.name()));
+        for w in &self.weights {
+            if !required.contains(&w.role.as_str()) {
+                return Err(format!("catalog op {} has unknown weight role {}", self.op.name(), w.role));
+            }
+            if w.name.is_empty() {
+                return Err(format!("catalog op {} role {} has an empty weight name", self.op.name(), w.role));
             }
         }
         Ok(())
@@ -275,23 +306,42 @@ mod tests {
         assert!(b.contains(1, 1_000_000));
     }
 
+    fn wref(role: &str, name: &str) -> WeightRef {
+        WeightRef { role: role.into(), name: name.into(), layout: WeightLayout::GgufBlocks }
+    }
+
     #[test]
     fn weightless_matvec_is_rejected() {
-        let n = Node { op: Op::Matvec, numerics: numerics(), weight: None, layer: Some(0) };
+        let n = Node { op: Op::Matvec, numerics: numerics(), weights: vec![], layer: Some(0) };
         assert!(n.validate().is_err());
     }
 
     #[test]
+    fn multi_weight_ops_require_every_role() {
+        let mut n = Node {
+            op: Op::SsmDelta,
+            numerics: numerics(),
+            weights: vec![wref("dt_bias", "blk.0.ssm_dt.bias"), wref("a", "blk.0.ssm_a")],
+            layer: Some(0),
+        };
+        assert!(n.validate().is_err(), "missing norm role");
+        n.weights.push(wref("norm", "blk.0.ssm_norm"));
+        assert!(n.validate().is_ok());
+        n.weights.push(wref("bogus", "x"));
+        assert!(n.validate().is_err(), "unknown role");
+    }
+
+    #[test]
     fn program_inventory_dedups() {
-        let w = |s: &str| Some((s.to_string(), WeightLayout::GgufBlocks));
+        let w = |s: &str| vec![wref("weight", s)];
         let p = Program {
             bucket: Bucket { columns: 1, layout: BatchLayout::Single, max_past: None },
             nodes: vec![
-                Node { op: Op::Embed, numerics: numerics(), weight: w("token_embd"), layer: None },
-                Node { op: Op::RmsNorm, numerics: numerics(), weight: w("blk.0.attn_norm"), layer: Some(0) },
-                Node { op: Op::Matvec, numerics: numerics(), weight: w("blk.0.attn_q"), layer: Some(0) },
-                Node { op: Op::Matvec, numerics: numerics(), weight: w("blk.0.attn_k"), layer: Some(0) },
-                Node { op: Op::Argmax, numerics: numerics(), weight: None, layer: None },
+                Node { op: Op::Embed, numerics: numerics(), weights: w("token_embd"), layer: None },
+                Node { op: Op::RmsNorm, numerics: numerics(), weights: w("blk.0.attn_norm"), layer: Some(0) },
+                Node { op: Op::Matvec, numerics: numerics(), weights: w("blk.0.attn_q"), layer: Some(0) },
+                Node { op: Op::Matvec, numerics: numerics(), weights: w("blk.0.attn_k"), layer: Some(0) },
+                Node { op: Op::Argmax, numerics: numerics(), weights: vec![], layer: None },
             ],
         };
         assert!(p.validate().is_ok());
