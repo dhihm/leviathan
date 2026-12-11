@@ -23,8 +23,9 @@ measured result into a reusable artifact.
 
 ## Where Leviathan already is
 
-- `lev-ir` parses `lev-model-ir-1` graphs (single-v1 and ragged-v1 layouts)
-  with structural validation, op counts and layer segmentation.
+- `lev-ir` parses `lev-model-ir-1` graphs (single-v1, ragged-v1 and
+  paged-v1 layouts); validation checks argument references, with op
+  counts and layer segmentation as helpers.
 - `lev-forge` already derives bounded, deterministic schedule candidates
   from measured `DeviceCaps`, with a stable baseline as candidate 0 and a
   legality predicate per candidate (`schedule.rs`). Kernel emitters in
@@ -177,8 +178,8 @@ found the draft's premise partly wrong. Verified corrections:
 - The Rust serving path has no selection loop: `derive` runs only in CLI
   sweeps and `GpuModel::open_with` uses hand-picked schedule constants.
   Add M0.5: wire measured selection into `GpuModel`, or declare the
-  constants sealed. Also remove the silent IR-to-hand-written fallback,
-  which contradicts the no-silent-fallback non-goal.
+  constants sealed. Also remove the automatic IR-to-hand-written fallback (currently logged
+  via eprintln), which contradicts the no-silent-fallback non-goal.
 - Sealing identity must include the selected candidate, gate/tolerance
   version, weight layout and numerics profile, with a load-time content
   digest as truth and identity only as lookup key. Per-provider weight

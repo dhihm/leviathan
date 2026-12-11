@@ -162,9 +162,11 @@ pub struct Bucket {
     /// Column count (tokens per step: batch x speculative width).
     pub columns: u32,
     pub layout: BatchLayout,
-    /// Past-length class upper bound; `None` means the provider loops
-    /// over arbitrary past length inside one program.
-    pub max_past: Option<u32>,
+    /// Largest past length the program is valid for. Mandatory for every
+    /// layout: existing providers bake the context length into kernels
+    /// and cache allocation, so an unbounded bucket would misrepresent
+    /// the program and collide in sealed identity.
+    pub max_past: u32,
 }
 
 impl Bucket {
@@ -172,11 +174,8 @@ impl Bucket {
         if self.columns == 0 {
             return Err("bucket columns must be positive".into());
         }
-        if self.layout == BatchLayout::PaddedStatic && self.max_past.is_none() {
-            return Err("padded-static buckets must declare a past-length bound".into());
-        }
-        if self.max_past == Some(0) {
-            return Err("bucket max_past must be positive when declared".into());
+        if self.max_past == 0 {
+            return Err("bucket max_past (context bound) must be positive".into());
         }
         Ok(())
     }
@@ -184,7 +183,7 @@ impl Bucket {
     /// Whether a request with `columns` and `past` fits this bucket.
     /// Column count must match exactly: programs are shape-specialized.
     pub fn contains(&self, columns: u32, past: u32) -> bool {
-        self.columns == columns && self.max_past.map_or(true, |m| past <= m)
+        self.columns == columns && past <= self.max_past
     }
 }
 
@@ -204,8 +203,15 @@ pub struct WeightRef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
     pub op: Op,
-    pub numerics: Numerics,
+    /// Numerics profile; `None` only where numerics are meaningless
+    /// (`embed`, `argmax`), so equivalent programs hash identically.
+    pub numerics: Option<Numerics>,
     pub weights: Vec<WeightRef>,
+    /// Named value operands (backend-neutral buffer roles, e.g. the
+    /// residual addend of a norm or the output slot of a matvec).
+    pub inputs: Vec<String>,
+    pub output: Option<String>,
+    /// Required for layer ops (ssm_*, attn_*); `None` elsewhere.
     pub layer: Option<usize>,
 }
 
@@ -222,8 +228,29 @@ impl Op {
     }
 }
 
+impl Op {
+    fn needs_layer(self) -> bool {
+        matches!(self, Op::SsmConv | Op::SsmQkNorm | Op::SsmDelta | Op::AttnPrep | Op::AttnDecode)
+    }
+    fn needs_numerics(self) -> bool {
+        !matches!(self, Op::Embed | Op::Argmax)
+    }
+}
+
 impl Node {
     pub fn validate(&self) -> Result<(), String> {
+        if self.op.needs_layer() && self.layer.is_none() {
+            return Err(format!("catalog op {} requires a layer", self.op.name()));
+        }
+        if self.op.needs_numerics() && self.numerics.is_none() {
+            return Err(format!("catalog op {} requires a numerics profile", self.op.name()));
+        }
+        if !self.op.needs_numerics() && self.numerics.is_some() {
+            return Err(format!("catalog op {} must not carry numerics", self.op.name()));
+        }
+        if self.inputs.iter().any(|i| i.is_empty()) || self.output.as_deref() == Some("") {
+            return Err(format!("catalog op {} has an empty operand name", self.op.name()));
+        }
         let required = self.op.weight_roles();
         for role in required {
             match self.weights.iter().filter(|w| &w.role == role).count() {
@@ -289,21 +316,45 @@ mod tests {
     }
 
     #[test]
-    fn padded_static_bucket_needs_past_bound() {
-        let b = Bucket { columns: 8, layout: BatchLayout::PaddedStatic, max_past: None };
-        assert!(b.validate().is_err());
-        let b = Bucket { max_past: Some(4096), ..b };
+    fn op_all_covers_every_variant() {
+        // Exhaustive match: adding a variant without extending ALL
+        // still compiles here, so count via the match arms instead.
+        fn counted(op: Op) -> usize {
+            match op {
+                Op::Embed | Op::RmsNorm | Op::Matvec | Op::Swiglu | Op::SsmConv | Op::SsmQkNorm
+                | Op::SsmDelta | Op::AttnPrep | Op::AttnDecode | Op::Argmax => 1,
+            }
+        }
+        assert_eq!(Op::ALL.iter().map(|o| counted(*o)).sum::<usize>(), 10);
+        assert_eq!(Op::ALL.len(), 10);
+    }
+
+    #[test]
+    fn layer_and_numerics_rules() {
+        let mut n = Node {
+            op: Op::AttnDecode,
+            numerics: Some(numerics()),
+            weights: vec![],
+            inputs: vec![],
+            output: None,
+            layer: None,
+        };
+        assert!(n.validate().is_err(), "attn_decode requires a layer");
+        n.layer = Some(0);
+        assert!(n.validate().is_ok());
+        n.numerics = None;
+        assert!(n.validate().is_err(), "attn_decode requires numerics");
+    }
+
+    #[test]
+    fn bucket_is_a_finite_shape_domain() {
+        let b = Bucket { columns: 8, layout: BatchLayout::PaddedStatic, max_past: 4096 };
         assert!(b.validate().is_ok());
         assert!(b.contains(8, 4096));
         assert!(!b.contains(8, 4097));
         assert!(!b.contains(4, 128));
-    }
-
-    #[test]
-    fn looping_bucket_accepts_any_past() {
-        let b = Bucket { columns: 1, layout: BatchLayout::Paged, max_past: None };
-        assert!(b.validate().is_ok());
-        assert!(b.contains(1, 1_000_000));
+        let zero = Bucket { max_past: 0, ..b };
+        assert!(zero.validate().is_err());
     }
 
     fn wref(role: &str, name: &str) -> WeightRef {
@@ -312,7 +363,7 @@ mod tests {
 
     #[test]
     fn weightless_matvec_is_rejected() {
-        let n = Node { op: Op::Matvec, numerics: numerics(), weights: vec![], layer: Some(0) };
+        let n = Node { op: Op::Matvec, numerics: Some(numerics()), weights: vec![], layer: Some(0), inputs: vec![], output: None };
         assert!(n.validate().is_err());
     }
 
@@ -320,8 +371,10 @@ mod tests {
     fn multi_weight_ops_require_every_role() {
         let mut n = Node {
             op: Op::SsmDelta,
-            numerics: numerics(),
+            numerics: Some(numerics()),
             weights: vec![wref("dt_bias", "blk.0.ssm_dt.bias"), wref("a", "blk.0.ssm_a")],
+            inputs: vec![],
+            output: None,
             layer: Some(0),
         };
         assert!(n.validate().is_err(), "missing norm role");
@@ -335,13 +388,13 @@ mod tests {
     fn program_inventory_dedups() {
         let w = |s: &str| vec![wref("weight", s)];
         let p = Program {
-            bucket: Bucket { columns: 1, layout: BatchLayout::Single, max_past: None },
+            bucket: Bucket { columns: 1, layout: BatchLayout::Single, max_past: 4096 },
             nodes: vec![
-                Node { op: Op::Embed, numerics: numerics(), weights: w("token_embd"), layer: None },
-                Node { op: Op::RmsNorm, numerics: numerics(), weights: w("blk.0.attn_norm"), layer: Some(0) },
-                Node { op: Op::Matvec, numerics: numerics(), weights: w("blk.0.attn_q"), layer: Some(0) },
-                Node { op: Op::Matvec, numerics: numerics(), weights: w("blk.0.attn_k"), layer: Some(0) },
-                Node { op: Op::Argmax, numerics: numerics(), weights: vec![], layer: None },
+                Node { op: Op::Embed, numerics: None, weights: w("token_embd"), layer: None, inputs: vec![], output: None },
+                Node { op: Op::RmsNorm, numerics: Some(numerics()), weights: w("blk.0.attn_norm"), layer: Some(0), inputs: vec![], output: None },
+                Node { op: Op::Matvec, numerics: Some(numerics()), weights: w("blk.0.attn_q"), layer: Some(0), inputs: vec![], output: None },
+                Node { op: Op::Matvec, numerics: Some(numerics()), weights: w("blk.0.attn_k"), layer: Some(0), inputs: vec![], output: None },
+                Node { op: Op::Argmax, numerics: None, weights: vec![], layer: None, inputs: vec![], output: None },
             ],
         };
         assert!(p.validate().is_ok());

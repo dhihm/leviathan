@@ -44,12 +44,21 @@ same semantics under a different `BatchLayout` in the bucket
 
 ## Buckets
 
-A bucket is `(columns, layout, max_past?)`, provider-declared. CUDA and
-Vulkan loop over past length (`max_past: None`); TPU pads to a static
-program and must declare the bound. Column count matches exactly.
+A bucket is `(columns, layout, max_past)`, provider-declared.
+`max_past` is a mandatory context bound for every layout: existing
+providers bake the context length into kernels and cache allocation,
+and TPU additionally pads to a static program. Column count matches exactly.
 Today's implicit grid (`BATCH_SIZES = [1,2,4,8,64]` vs kernel indices
 accepting 1,2,3,4,8,16) becomes an explicit provider bucket table in
 the next M0 step.
+
+Notes from review: `KOp::Embed` carries no weight (implicit
+`token_embd`); the catalog makes it explicit. Prefill/chunked programs
+are out of M0 scope. `WeightLayout::GgufBlocks` relies on the GGUF
+tensor type being part of weight identity; `ProviderTiled` naming and
+versioning live in the qualification manifest. Colab measurements in
+the design doc are provisional until raw logs are committed as
+evidence.
 
 ## Next M0 steps
 
@@ -59,4 +68,5 @@ the next M0 step.
 3. Provider/candidate interface with manifest schema (qualification
    manifest distinct from sealed artifact).
 4. Metal conformance fixtures against the op contracts.
-5. Remove the silent IR-to-hand-written fallback in `gpu.rs`.
+5. Remove the automatic IR-to-hand-written fallback in `gpu.rs`
+   (currently logged, not silent).
