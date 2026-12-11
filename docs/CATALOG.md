@@ -77,13 +77,27 @@ follows it. Tests cover the tiny single/ragged/paged fixtures and all three
 bundled Ornith streams (single, ragged, paged) (468 `KOp`s -> 436 catalog nodes; the 32 `Quant`
 ops fold away), and the Ornith program exercises all 10 catalog ops.
 
+## Canonical form
+
+`Program::to_canonical_json` is the `lev-catalog-1` byte format:
+compact JSON, no whitespace, decimal integers, fixed key order
+(format, bucket, nodes; per node op, layer, numerics, weights,
+inputs, outputs), weights sorted by (role, name, layout), node and
+operand order preserved. Strings escape quote and backslash, use
+short escapes for newline/carriage-return/tab, lowercase `\u00xx`
+for other C0 controls, raw UTF-8 elsewhere. `Program::digest` is
+SHA-256 of those bytes. Validation includes dataflow (every input
+produced by an earlier node or the external `token`), so an invalid
+program has no canonical form or digest. The exact GGUF block type
+is weight identity outside this format and does not change the
+digest.
+
 ## Next M0 steps
 
-1. Canonical serialization + hashing of `Program` (identity input).
-2. Extend `steps_equal` parity to catalog-lowered streams for every
+1. Extend `steps_equal` parity to catalog-lowered streams for every
    column count.
-3. Provider/candidate interface with manifest schema (qualification
+2. Provider/candidate interface with manifest schema (qualification
    manifest distinct from sealed artifact).
-4. Metal conformance fixtures against the op contracts.
-5. Remove the automatic IR-to-hand-written fallback in `gpu.rs`
+3. Metal conformance fixtures against the op contracts.
+4. Remove the automatic IR-to-hand-written fallback in `gpu.rs`
    (currently logged, not silent).

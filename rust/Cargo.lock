@@ -20,6 +20,9 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "lev-catalog"
 version = "0.0.1"
+dependencies = [
+ "lev-digest",
+]
 
 [[package]]
 name = "lev-cli"
@@ -40,8 +43,15 @@ name = "lev-cpu"
 version = "0.0.1"
 
 [[package]]
+name = "lev-digest"
+version = "0.0.1"
+
+[[package]]
 name = "lev-forge"
 version = "0.0.1"
+dependencies = [
+ "lev-digest",
+]
 
 [[package]]
 name = "lev-gguf"
