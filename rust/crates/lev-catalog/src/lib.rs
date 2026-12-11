@@ -19,8 +19,10 @@
 //! outside every sealed bucket is an error or a declared, qualified eager
 //! path, never a silent substitution.
 //!
-//! This crate is types and validation only. Emitters, candidate derivation
+//! This crate is types, validation, and canonical serialization. Emitters, candidate derivation
 //! and the gate stay in the provider crates (`lev-forge` for Vulkan).
+
+pub mod canonical;
 
 /// Catalog format identifier, versioned like `lev-model-ir-1`.
 pub const FORMAT: &str = "lev-catalog-1";
@@ -246,6 +248,9 @@ impl Node {
         if self.op.needs_layer() && self.layer.is_none() {
             return Err(format!("catalog op {} requires a layer", self.op.name()));
         }
+        if !self.op.needs_layer() && self.layer.is_some() {
+            return Err(format!("catalog op {} must not carry a layer", self.op.name()));
+        }
         if self.op.needs_numerics() && self.numerics.is_none() {
             return Err(format!("catalog op {} requires a numerics profile", self.op.name()));
         }
@@ -275,9 +280,9 @@ impl Node {
     }
 }
 
-/// A catalog program for one bucket. Canonical serialization and hashing
-/// are the next M0 step; this type is the in-memory contract providers
-/// and the gate agree on.
+/// A catalog program for one bucket. Canonical serialization and the
+/// program digest live in [`canonical`]; this type is the in-memory
+/// contract providers and the gate agree on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
     pub bucket: Bucket,
@@ -290,7 +295,19 @@ impl Program {
         if self.nodes.is_empty() {
             return Err("catalog program has no nodes".into());
         }
-        self.nodes.iter().try_for_each(Node::validate)
+        self.nodes.iter().try_for_each(Node::validate)?;
+        // Dataflow: every input must be produced by an earlier node or
+        // be the external token input. Values persist until overwritten.
+        let mut produced: std::collections::HashSet<&str> = ["token"].into_iter().collect();
+        for (i, n) in self.nodes.iter().enumerate() {
+            for input in &n.inputs {
+                if !produced.contains(input.as_str()) {
+                    return Err(format!("node {i} ({}) reads unproduced value {input}", n.op.name()));
+                }
+            }
+            produced.extend(n.outputs.iter().map(String::as_str));
+        }
+        Ok(())
     }
 
     /// Ops used, sorted by name, for provider coverage checks: a provider
@@ -395,9 +412,9 @@ mod tests {
             bucket: Bucket { columns: 1, layout: BatchLayout::Single, max_past: 4096 },
             nodes: vec![
                 Node { op: Op::Embed, numerics: None, weights: w("token_embd"), layer: None, inputs: vec![], outputs: vec![] },
-                Node { op: Op::RmsNorm, numerics: Some(numerics()), weights: w("blk.0.attn_norm"), layer: Some(0), inputs: vec![], outputs: vec![] },
-                Node { op: Op::Matvec, numerics: Some(numerics()), weights: w("blk.0.attn_q"), layer: Some(0), inputs: vec![], outputs: vec![] },
-                Node { op: Op::Matvec, numerics: Some(numerics()), weights: w("blk.0.attn_k"), layer: Some(0), inputs: vec![], outputs: vec![] },
+                Node { op: Op::RmsNorm, numerics: Some(numerics()), weights: w("blk.0.attn_norm"), layer: None, inputs: vec![], outputs: vec![] },
+                Node { op: Op::Matvec, numerics: Some(numerics()), weights: w("blk.0.attn_q"), layer: None, inputs: vec![], outputs: vec![] },
+                Node { op: Op::Matvec, numerics: Some(numerics()), weights: w("blk.0.attn_k"), layer: None, inputs: vec![], outputs: vec![] },
                 Node { op: Op::Argmax, numerics: None, weights: vec![], layer: None, inputs: vec![], outputs: vec![] },
             ],
         };

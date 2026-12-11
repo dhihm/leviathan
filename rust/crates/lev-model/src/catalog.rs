@@ -84,11 +84,6 @@ fn weight_f32(role: &str, name: &str) -> WeightRef {
     WeightRef { role: role.into(), name: name.into(), layout: WeightLayout::F32 }
 }
 
-/// Layer index encoded in a `blk.<n>.*` GGUF tensor name, if any.
-fn weight_layer(name: &str) -> Option<usize> {
-    name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
-}
-
 fn node(
     op: Op,
     columns: u32,
@@ -173,14 +168,14 @@ pub fn catalog_program(ops: &[KOp], bucket: Bucket) -> Result<Program, String> {
                     vec![weight_f32("weight", w)],
                     inputs,
                     outputs,
-                    weight_layer(w),
+                    None,
                 ));
                 activation = Some("hidden");
             }
             KOp::Quant { src } => activation = Some(slot_name(*src)),
             KOp::Matvec { weight: w, out } => {
                 let src = activation.ok_or(format!("op {i}: matvec {w} has no activation source"))?;
-                nodes.push(node(Op::Matvec, bucket.columns, vec![weight("weight", w)], vec![src], vec![slot_name(*out)], weight_layer(w)));
+                nodes.push(node(Op::Matvec, bucket.columns, vec![weight("weight", w)], vec![src], vec![slot_name(*out)], None));
             }
             KOp::SwigluQuant => {
                 nodes.push(node(Op::Swiglu, bucket.columns, vec![], vec!["gate", "up"], vec!["swiglu"], None));
@@ -223,18 +218,6 @@ pub fn catalog_program(ops: &[KOp], bucket: Bucket) -> Result<Program, String> {
             }
             KOp::Argmax => nodes.push(node(Op::Argmax, bucket.columns, vec![], vec!["logits"], vec!["token", "margin"], None)),
         }
-    }
-
-    // Dataflow: every input must be produced by an earlier node or be
-    // the external token input. Values persist until overwritten.
-    let mut produced: std::collections::HashSet<&str> = ["token"].into_iter().collect();
-    for (i, n) in nodes.iter().enumerate() {
-        for input in &n.inputs {
-            if !produced.contains(input.as_str()) {
-                return Err(format!("node {i} ({}) reads unproduced value {input}", n.op.name()));
-            }
-        }
-        produced.extend(n.outputs.iter().map(String::as_str));
     }
 
     let program = Program { bucket, nodes };
@@ -310,6 +293,24 @@ mod tests {
                 n.inputs[0]
             );
         }
+    }
+
+    #[test]
+    fn bundled_ornith_program_has_a_stable_canonical_digest() {
+        let ops = lowered("ir/ornith-1.5-9b.json");
+        let p = catalog_program(&ops, bucket(BatchLayout::Single)).unwrap();
+        let json = p.to_canonical_json().unwrap();
+        assert!(json.starts_with("{\"format\":\"lev-catalog-1\""), "{}", json.get(..64).unwrap_or(&json));
+        // Re-lowering the same stream digests identically; another bucket
+        // is another program and must not collide with it.
+        let again = catalog_program(&ops, bucket(BatchLayout::Single)).unwrap();
+        assert_eq!(p.digest().unwrap(), again.digest().unwrap());
+        let ragged = catalog_program(
+            &lowered("ir/ornith-1.5-9b-ragged.json"),
+            Bucket { columns: 8, layout: BatchLayout::Ragged, max_past: 4096 },
+        )
+        .unwrap();
+        assert_ne!(p.digest().unwrap(), ragged.digest().unwrap());
     }
 
     #[test]
