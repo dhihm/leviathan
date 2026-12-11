@@ -1,8 +1,8 @@
 # Catalog (`lev-catalog-1`): M0 inventory
 
-Status: M0 first slice, 2026-12-11. Types live in
-`rust/crates/lev-catalog`; no provider consumes them yet, and no existing
-behavior changes.
+Status: M0, 2026-12-11. Types live in `rust/crates/lev-catalog`;
+`lev-model::catalog` lowers a `KOp` stream to a catalog program. No
+provider consumes the result yet, and no existing behavior changes.
 
 ## Why
 
@@ -60,11 +60,28 @@ versioning live in the qualification manifest. Colab measurements in
 the design doc are provisional until raw logs are committed as
 evidence.
 
+## KOp lowering parity
+
+`lev_model::catalog::catalog_program` expresses a `KOp` stream as a
+catalog program for a bucket. `NormQuant` becomes `rmsnorm` and
+`SwigluQuant` becomes `swiglu` (the quantize half is the following
+matvec's numerics); `Quant` folds into the next matvec's activation
+input; `Embed` names `token_embd.weight` explicitly; `SsmQkNorm` takes
+its layer from the preceding `SsmConv`. A stream whose batch variants
+disagree with the bucket layout is an error.
+
+One finding from the fixtures: a paged-KV program still runs its SSM
+layers as ragged batch variants (the state pool is ragged; only KV is
+paged), so `BatchLayout` names the KV layout and the state pool
+follows it. Tests cover the tiny single/ragged/paged fixtures and all three
+bundled Ornith streams (single, ragged, paged) (468 `KOp`s -> 436 catalog nodes; the 32 `Quant`
+ops fold away), and the Ornith program exercises all 10 catalog ops.
+
 ## Next M0 steps
 
 1. Canonical serialization + hashing of `Program` (identity input).
-2. Lower `KOp` streams to catalog programs and extend `steps_equal`
-   parity to catalog-lowered streams for every column count.
+2. Extend `steps_equal` parity to catalog-lowered streams for every
+   column count.
 3. Provider/candidate interface with manifest schema (qualification
    manifest distinct from sealed artifact).
 4. Metal conformance fixtures against the op contracts.

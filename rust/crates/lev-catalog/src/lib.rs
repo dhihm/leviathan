@@ -145,8 +145,11 @@ pub enum Tolerance {
 /// hashed; two providers sharing an op do not share a layout by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WeightLayout {
-    /// GGUF block formats as stored (Q4_K, Q6_K, Q8_0, ...).
+    /// GGUF block formats as stored (Q4_K, Q6_K, Q8_0, ...). The exact
+    /// block type is part of the weight identity, not this enum.
     GgufBlocks,
+    /// Plain f32 tensor as stored (norm weights, SSM parameters).
+    F32,
     /// Dequantized bf16, row-major.
     Bf16RowMajor,
     /// Int8 weight-only with per-channel/group scales.
@@ -209,8 +212,9 @@ pub struct Node {
     pub weights: Vec<WeightRef>,
     /// Named value operands (backend-neutral buffer roles, e.g. the
     /// residual addend of a norm or the output slot of a matvec).
+    /// Values persist until overwritten; this is not SSA.
     pub inputs: Vec<String>,
-    pub output: Option<String>,
+    pub outputs: Vec<String>,
     /// Required for layer ops (ssm_*, attn_*); `None` elsewhere.
     pub layer: Option<usize>,
 }
@@ -248,7 +252,7 @@ impl Node {
         if !self.op.needs_numerics() && self.numerics.is_some() {
             return Err(format!("catalog op {} must not carry numerics", self.op.name()));
         }
-        if self.inputs.iter().any(|i| i.is_empty()) || self.output.as_deref() == Some("") {
+        if self.inputs.iter().chain(&self.outputs).any(|i| i.is_empty()) {
             return Err(format!("catalog op {} has an empty operand name", self.op.name()));
         }
         let required = self.op.weight_roles();
@@ -336,7 +340,7 @@ mod tests {
             numerics: Some(numerics()),
             weights: vec![],
             inputs: vec![],
-            output: None,
+            outputs: vec![],
             layer: None,
         };
         assert!(n.validate().is_err(), "attn_decode requires a layer");
@@ -363,7 +367,7 @@ mod tests {
 
     #[test]
     fn weightless_matvec_is_rejected() {
-        let n = Node { op: Op::Matvec, numerics: Some(numerics()), weights: vec![], layer: Some(0), inputs: vec![], output: None };
+        let n = Node { op: Op::Matvec, numerics: Some(numerics()), weights: vec![], layer: Some(0), inputs: vec![], outputs: vec![] };
         assert!(n.validate().is_err());
     }
 
@@ -374,7 +378,7 @@ mod tests {
             numerics: Some(numerics()),
             weights: vec![wref("dt_bias", "blk.0.ssm_dt.bias"), wref("a", "blk.0.ssm_a")],
             inputs: vec![],
-            output: None,
+            outputs: vec![],
             layer: Some(0),
         };
         assert!(n.validate().is_err(), "missing norm role");
@@ -390,11 +394,11 @@ mod tests {
         let p = Program {
             bucket: Bucket { columns: 1, layout: BatchLayout::Single, max_past: 4096 },
             nodes: vec![
-                Node { op: Op::Embed, numerics: None, weights: w("token_embd"), layer: None, inputs: vec![], output: None },
-                Node { op: Op::RmsNorm, numerics: Some(numerics()), weights: w("blk.0.attn_norm"), layer: Some(0), inputs: vec![], output: None },
-                Node { op: Op::Matvec, numerics: Some(numerics()), weights: w("blk.0.attn_q"), layer: Some(0), inputs: vec![], output: None },
-                Node { op: Op::Matvec, numerics: Some(numerics()), weights: w("blk.0.attn_k"), layer: Some(0), inputs: vec![], output: None },
-                Node { op: Op::Argmax, numerics: None, weights: vec![], layer: None, inputs: vec![], output: None },
+                Node { op: Op::Embed, numerics: None, weights: w("token_embd"), layer: None, inputs: vec![], outputs: vec![] },
+                Node { op: Op::RmsNorm, numerics: Some(numerics()), weights: w("blk.0.attn_norm"), layer: Some(0), inputs: vec![], outputs: vec![] },
+                Node { op: Op::Matvec, numerics: Some(numerics()), weights: w("blk.0.attn_q"), layer: Some(0), inputs: vec![], outputs: vec![] },
+                Node { op: Op::Matvec, numerics: Some(numerics()), weights: w("blk.0.attn_k"), layer: Some(0), inputs: vec![], outputs: vec![] },
+                Node { op: Op::Argmax, numerics: None, weights: vec![], layer: None, inputs: vec![], outputs: vec![] },
             ],
         };
         assert!(p.validate().is_ok());

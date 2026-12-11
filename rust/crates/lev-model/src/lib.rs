@@ -11,6 +11,7 @@ use std::fs::File;
 use lev_cpu::{matvec_q4k_f32, matvec_q6k_f32, QK_K};
 use lev_gguf::{GgmlType, GgufFile};
 
+pub mod catalog;
 pub mod gpu;
 pub mod kv;
 pub mod lower;
