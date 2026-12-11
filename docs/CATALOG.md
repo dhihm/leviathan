@@ -92,12 +92,26 @@ program has no canonical form or digest. The exact GGUF block type
 is weight identity outside this format and does not change the
 digest.
 
+## Provider and qualification contracts
+
+`lev_catalog::provider` defines `ProviderDecl` (declared ops and
+buckets), `Candidate`s (baseline first), and `QualificationManifest`
+(`lev-manifest-1`) — gate evidence for one (program digest,
+provider, bucket), with fixture digest, sample count and rejection
+reasons recorded. `validate_against` binds a manifest to its
+provider declaration and program (coverage, bucket, digest);
+`validate` alone only checks the manifest is well-formed. Selection
+is deterministic: fastest qualified candidate, but the baseline is
+kept unless beaten by more than the manifest margin (a rejected
+baseline has no margin protection); ties go to the lower index. The
+manifest has a canonical form and digest, and is evidence, not a
+servable artifact; sealing additionally binds the selected
+candidate, materialized weights and toolchain.
+
 ## Next M0 steps
 
 1. Extend `steps_equal` parity to catalog-lowered streams for every
    column count.
-2. Provider/candidate interface with manifest schema (qualification
-   manifest distinct from sealed artifact).
-3. Metal conformance fixtures against the op contracts.
-4. Remove the automatic IR-to-hand-written fallback in `gpu.rs`
+2. Metal conformance fixtures against the op contracts.
+3. Remove the automatic IR-to-hand-written fallback in `gpu.rs`
    (currently logged, not silent).
