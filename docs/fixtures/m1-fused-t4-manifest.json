@@ -1,0 +1,162 @@
+{
+  "format": "lev-manifest-1",
+  "provider": "cuda-triton-prototype",
+  "provider_version": "m1-fused-2",
+  "device": "Tesla T4",
+  "torch_version": "2.14.1+cu130",
+  "triton_version": "3.8.0",
+  "gate_version": "gate-2-float64-oracle",
+  "relative_tolerance": 0.0001,
+  "fixture_digest": "049e5df1538b5f8684cdb74d5556b7d884eee62f29430ef3a309508388d26f3c",
+  "sample_count": 500,
+  "margin_bp": 500,
+  "weight_bytes": 10485760,
+  "ops": [
+    {
+      "op": "rmsnorm+matvec_q4",
+      "max_abs_err": 1.673e-06,
+      "results": [
+        {
+          "index": 0,
+          "schedule": "triton-unfused-byte",
+          "outcome": "qualified",
+          "median_ns": 221573,
+          "effective_gbps": 47.3
+        },
+        {
+          "index": 1,
+          "schedule": "triton-unfused-words",
+          "outcome": "qualified",
+          "median_ns": 87333,
+          "effective_gbps": 120.1
+        },
+        {
+          "index": 2,
+          "schedule": "triton-fused-recompute",
+          "outcome": "qualified",
+          "median_ns": 158982,
+          "effective_gbps": 66.0
+        },
+        {
+          "index": 3,
+          "schedule": "triton-fused-two-launch",
+          "outcome": "qualified",
+          "median_ns": 120741,
+          "effective_gbps": 86.8
+        }
+      ],
+      "word_sweep": [
+        {
+          "block_words": 16,
+          "num_warps": 1,
+          "median_ns": 156397,
+          "effective_gbps": 67.0
+        },
+        {
+          "block_words": 16,
+          "num_warps": 2,
+          "median_ns": 223962,
+          "effective_gbps": 46.8
+        },
+        {
+          "block_words": 16,
+          "num_warps": 4,
+          "median_ns": 379817,
+          "effective_gbps": 27.6
+        },
+        {
+          "block_words": 32,
+          "num_warps": 1,
+          "median_ns": 109554,
+          "effective_gbps": 95.7
+        },
+        {
+          "block_words": 32,
+          "num_warps": 2,
+          "median_ns": 137350,
+          "effective_gbps": 76.3
+        },
+        {
+          "block_words": 32,
+          "num_warps": 4,
+          "median_ns": 218122,
+          "effective_gbps": 48.1
+        },
+        {
+          "block_words": 32,
+          "num_warps": 8,
+          "median_ns": 386816,
+          "effective_gbps": 27.1
+        },
+        {
+          "block_words": 64,
+          "num_warps": 1,
+          "median_ns": 95798,
+          "effective_gbps": 109.5
+        },
+        {
+          "block_words": 64,
+          "num_warps": 2,
+          "median_ns": 116122,
+          "effective_gbps": 90.3
+        },
+        {
+          "block_words": 64,
+          "num_warps": 4,
+          "median_ns": 135119,
+          "effective_gbps": 77.6
+        },
+        {
+          "block_words": 64,
+          "num_warps": 8,
+          "median_ns": 227019,
+          "effective_gbps": 46.2
+        },
+        {
+          "block_words": 128,
+          "num_warps": 1,
+          "median_ns": 87632,
+          "effective_gbps": 119.7
+        },
+        {
+          "block_words": 128,
+          "num_warps": 2,
+          "median_ns": 96336,
+          "effective_gbps": 108.8
+        },
+        {
+          "block_words": 128,
+          "num_warps": 4,
+          "median_ns": 113582,
+          "effective_gbps": 92.3
+        },
+        {
+          "block_words": 128,
+          "num_warps": 8,
+          "median_ns": 138374,
+          "effective_gbps": 75.8
+        }
+      ]
+    },
+    {
+      "op": "attn_decode_mh",
+      "max_abs_err": 5.7e-08,
+      "results": [
+        {
+          "index": 0,
+          "schedule": "eager-pytorch",
+          "outcome": "qualified",
+          "median_ns": 559244,
+          "effective_gbps": 240.0
+        },
+        {
+          "index": 1,
+          "schedule": "triton",
+          "outcome": "qualified",
+          "median_ns": 485997,
+          "effective_gbps": 276.2
+        }
+      ]
+    }
+  ]
+}
