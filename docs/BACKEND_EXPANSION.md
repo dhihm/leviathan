@@ -275,3 +275,30 @@ and that fused/step-level programs are where the time is.
   decode shapes (24.7-26.2 us vs 59.9-67.6 us), 3.54x at (512,4096),
   max abs error <= 1.9e-6. The fused single-launch form is the right
   catalog candidate shape; dispatch floor still dominates at B=1.
+
+## M0 finish + M1 first probe (2026-12-11)
+
+M0: catalog parity across every column count the Vulkan path builds
+(1/2/3 single, 1/2/4/8/64 ragged; digest distinct per bucket,
+numerics follow bucket width); op conformance fixtures in
+`docs/fixtures/catalog-conformance.json`; the bundled-IR fallback is
+model selection, not provider substitution, and `LEV_STRICT_IR=1`
+makes a mismatch an error.
+
+M1: `tools/cuda-prototype/m1_probe.py` on a free Colab T4, Triton
+kernels gated against eager PyTorch fixtures (TF32 off), evidence in
+`docs/fixtures/m1-t4-manifest.json`:
+
+| Op | Shape | Eager | Triton | Speedup | Max err |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| rmsnorm | 8x4096 | 63.6 us | 24.9 us | 2.56x | 4.8e-7 |
+| swiglu | 8x8192 | 18.8 us | 31.8 us | 0.59x | 9.5e-7 |
+| matvec q4 | 4096x4096 | 4581.7 us | 208.6 us | 21.97x | 2.9e-6 |
+| attn_decode | past 4096, d 128 | 68.0 us | 172.0 us | 0.40x | 1.7e-8 |
+
+All four pass their tolerance gate. The q4 baseline dequantizes in
+PyTorch, so 21.97x overstates the kernel win; the honest comparison
+is llama.cpp CUDA, still to run. swiglu and single-head attn_decode
+lose to eager at these shapes: dispatch and occupancy, not math.
+Next M1 step: fused step-level candidates (norm+matvec, multi-head
+attention) and the llama.cpp comparison for the go/no-go.

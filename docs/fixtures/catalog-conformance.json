@@ -1,0 +1,57 @@
+{
+  "format": "lev-catalog-conformance-1",
+  "note": "Op-level fixtures every provider (Metal, Vulkan, CUDA, TPU) must reproduce within its numerics tolerance. Generated from the float64 oracle definitions.",
+  "ops": [
+    {
+      "op": "rmsnorm",
+      "eps": 1e-06,
+      "input": [
+        0.5,
+        -1.0,
+        2.0,
+        0.25
+      ],
+      "weight": [
+        1.0,
+        0.5,
+        1.5,
+        2.0
+      ],
+      "expected": [
+        0.4338607523015305,
+        -0.4338607523015305,
+        2.603164513809183,
+        0.4338607523015305
+      ]
+    },
+    {
+      "op": "swiglu",
+      "gate": [
+        0.5,
+        -0.5,
+        1.0
+      ],
+      "up": [
+        2.0,
+        1.0,
+        -1.0
+      ],
+      "expected": [
+        0.6224593312018546,
+        -0.1887703343990727,
+        -0.7310585786300049
+      ]
+    },
+    {
+      "op": "argmax",
+      "logits": [
+        0.1,
+        2.5,
+        -1.0,
+        2.4
+      ],
+      "expected_token": 1,
+      "expected_margin": 0.1
+    }
+  ]
+}
