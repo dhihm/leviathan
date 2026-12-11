@@ -323,6 +323,36 @@ mod tests {
     }
 
     #[test]
+    fn catalog_parity_across_column_counts() {
+        // The catalog counterpart of steps_equal: for every column count
+        // the Vulkan path builds programs for, the same KOp stream must
+        // express as a valid catalog program, deterministically, with
+        // numerics following the bucket width.
+        let single = lowered("ir/ornith-1.5-9b.json");
+        let ragged = lowered("ir/ornith-1.5-9b-ragged.json");
+        for columns in [1u32, 2, 3] {
+            let b = Bucket { columns, layout: BatchLayout::Single, max_past: 4096 };
+            let p = catalog_program(&single, b).unwrap();
+            assert_eq!(p.digest().unwrap(), catalog_program(&single, b).unwrap().digest().unwrap());
+            assert!(p.nodes.iter().filter(|n| n.op == Op::Matvec)
+                .all(|n| n.numerics.unwrap().activation == Dtype::Int8Grouped));
+        }
+        let mut digests = Vec::new();
+        for columns in [1u32, 2, 4, 8, 64] {
+            let b = Bucket { columns, layout: BatchLayout::Ragged, max_past: 4096 };
+            let p = catalog_program(&ragged, b).unwrap();
+            assert_eq!(p.nodes.len(), 468 - 32, "columns {columns}");
+            let expected = if columns >= 64 { Dtype::F16 } else { Dtype::Int8Grouped };
+            assert!(p.nodes.iter().filter(|n| n.op == Op::Matvec)
+                .all(|n| n.numerics.unwrap().activation == expected), "columns {columns}");
+            digests.push(p.digest().unwrap());
+        }
+        digests.sort();
+        digests.dedup();
+        assert_eq!(digests.len(), 5, "each bucket is a distinct program identity");
+    }
+
+    #[test]
     fn layout_mismatch_is_an_error_not_a_substitution() {
         let ops = lowered("../lev-ir/tests/fixtures/tiny_ragged/ir.json");
         assert!(catalog_program(&ops, bucket(BatchLayout::Single)).is_err());
