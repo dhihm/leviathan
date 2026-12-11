@@ -420,8 +420,10 @@ fn load_ir(cfg: &Config) -> Result<Option<IrLowering>, Error> {
     })();
     match lowered {
         Ok(v) => Ok(Some(v)),
-        Err(e) if explicit => Err(e),
-        // The bundled IR describes Ornith-1.5-9B: another model file falls back to the hand-written passes.
+        Err(e) if explicit || std::env::var_os("LEV_STRICT_IR").is_some() => Err(e),
+        // The bundled IR describes Ornith-1.5-9B: another model file uses
+        // the hand-written passes. This is model selection, not provider
+        // substitution; LEV_STRICT_IR=1 makes a mismatch an error.
         Err(e) => {
             eprintln!("note: the bundled model IR does not fit this model file ({e}); using the hand-written passes");
             Ok(None)
