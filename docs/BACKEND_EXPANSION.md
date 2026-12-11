@@ -302,3 +302,104 @@ is llama.cpp CUDA, still to run. swiglu and single-head attn_decode
 lose to eager at these shapes: dispatch and occupancy, not math.
 Next M1 step: fused step-level candidates (norm+matvec, multi-head
 attention) and the llama.cpp comparison for the go/no-go.
+
+## M1 fused probe: why fusion lost, and the q4 bandwidth ceiling (2026-12-11)
+
+`tools/cuda-prototype/m1_fused_probe.py` was rewritten to test two
+hypotheses instead of reporting one fused number. Setup for everything
+below: free Colab T4, TF32 off, Triton 3.8, K=4096, GROUP=32, weights
+10.49 MB (8.39 MB packed + 2.10 MB scales); at ~320 GB/s peak the
+weight-only floor for one matvec is 32.8 us. Baselines the new candidates
+are measured against:
+
+| Schedule | Time | Effective weight BW |
+| :--- | ---: | ---: |
+| q4 matvec, byte loads, BLOCK_K=1024 | 110.2 us | 95.2 GB/s |
+| rmsnorm + q4 matvec, unfused (matvec at BLOCK_K=256) | 210.4 us | 49.9 GB/s |
+| rmsnorm + q4 matvec, fused, norm recomputed per row | 364.9 us | 28.7 GB/s |
+| multi-head attn decode, 32 heads, past 4096 | 484.5 us | 277 GB/s on KV |
+
+Why fusion lost. The fused kernel is not a slower matvec, it is a matvec
+plus 4096 copies of the norm. Each row program recomputes sum(x^2) over the
+full 4096-wide activation: 4096 programs x 16 KB = 67.1 MB of activation
+reads per pass, 6.4x the 10.5 MB of weights it exists to stream, and it
+makes that pass twice (statistic, then normalized activation). Total
+traffic is ~145 MB in 364.9 us, i.e. 396 GB/s aggregate - above the
+320 GB/s DRAM peak, so the x reads are being served from L2 and the kernel
+is bound by L2 bandwidth and issue rate, not by the weights. Fusion was
+the right idea applied to the wrong body: it multiplied activation traffic
+by 4096 instead of removing a 32 KB round-trip. Two secondary effects: the
+norm reduction is a serial dependency (reduce, rsqrt, then the second
+loop), so the passes do not overlap, and the second pass's activation
+reads thrash L1 because the per-SM working set is concurrent programs
+x 16 KB against a 64 KB L1. The comparison was also unfair to the unfused
+form, which ran its matvec at BLOCK_K=256: against the 110.2 us matvec the
+fused form is 3.3x slower, not 1.7x.
+
+Why q4 sits at 95 GB/s. The byte-loaded kernel issues one uint8 load per
+two columns at a `cols // 2` address, so every byte is fetched twice and
+Triton cannot widen the access to a 32- or 128-bit load; the per-program
+weight stream is also short (2 KB over 4 iterations), and 4096 one-row
+programs each touch a separate 2 KB slice of W with no reuse across
+programs. That is a load-issue and latency limit, not a DRAM limit:
+95.2 GB/s is 30% of peak, 3.4x off the 32.8 us floor.
+
+What the new candidates should achieve (hypotheses the probe now measures;
+the manifest records the sweep and the gate outcome instead of assuming
+either):
+
+1. Word-loaded matvec. `packed.view(torch.int32)` makes each load carry 8
+   nibbles in contiguous column order, so the access vectorizes and nibble
+   extraction becomes register work; BLOCK_WORDS x num_warps is swept.
+   Expected 1.8-2.5x over the byte form, i.e. 45-60 us = 175-235 GB/s. If
+   it lands below ~150 GB/s the limiter is the one-row-per-program shape,
+   not load width, and the next step is a row-blocked kernel (several rows
+   per program) to lengthen the weight stream.
+2. Two-launch fused candidate. A one-program kernel writes inv_rms into a
+   scalar buffer; the matvec programs read it and form x * inv_rms * nw
+   inline, so xn is never materialized. This removes the duplicated norm
+   pass (activation traffic 2 x 67 MB -> 1 x 67 MB, now L2-resident) for
+   one extra ~10 us launch, so it should land at the tuned matvec plus
+   that launch: ~55-75 us if the word matvec hits 45-60 us. Against the
+   210.4 us untuned unfused pair that is ~3x, but against a tuned unfused
+   pair (matvec + ~25 us rmsnorm) only ~1.1-1.3x at the midpoint, because
+   the structural saving is just the 32 KB xn round-trip and a cheaper
+   norm launch. The real value is compositional: in a step-level program
+   the producer op (residual add) can emit inv_rms, at which point both
+   the extra launch and the xn materialization disappear.
+3. The recompute variant stays as the control, now on the same word-loaded
+   body so the comparison isolates the norm strategy. It should improve
+   only by the word-load factor on its weight stream (~300-340 us), since
+   its cost is dominated by the two activation passes, which word loads do
+   not touch. If it improves much more than that, the traffic model above
+   is wrong and the norm recompute is not the bottleneck.
+
+One bound worth stating: even the two-launch form still reads 67 MB of
+activations per matvec, 6.4x the weight bytes, and that traffic can only
+come from L2. At an optimistic 1-2 TB/s of L2 bandwidth that alone is
+34-67 us, comparable to or larger than the 33 us weight floor, so the
+32.8 us floor is unreachable for a one-row-per-program matvec: the
+practical ceiling is ~50-70 us, and only a kernel that shares the
+activation across several rows (the N>1 GEMV shape) goes below it.
+
+Attention: 484.5 us is 277 GB/s over 134 MB of KV, 87% of peak, so the
+multi-head kernel is already bandwidth-saturated even though 32
+head-programs do not fill 40 SMs - occupancy is not the limiter there. The
+remaining attention win is fewer KV bytes (q4/int8 KV, paged layout), not
+kernel tuning.
+
+Gating: every schedule is checked against a float64 oracle (rel err
+<= 1e-4) and a failed gate marks it `failed` in the manifest instead of
+silently qualifying; the two-launch form is additionally gated against the
+unfused pipeline (<= 1e-5).
+
+Measured (T4, all gates pass against the float64 oracle): word-loaded
+q4 matvec best 87.6 us = 119.7 GB/s (BLOCK_WORDS=128, num_warps=1),
+1.24x over byte loads at BLOCK_K=1024 — below the 175-235 GB/s
+expectation, so program shape (one row per program) is the next
+limiter, as predicted. Unfused tuned pair (rmsnorm + word matvec)
+87.3 us beats fused two-launch 120.7 us and fused recompute
+159.0 us: at this shape fusion does not pay, because the matvec
+programs re-read the activation row from L2 either way and the
+norm round-trip is only 32 KB. Attention decode 486 us, 276 GB/s,
+1.15x over eager. Evidence: `docs/fixtures/m1-fused-t4-manifest.json`.
