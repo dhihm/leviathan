@@ -403,3 +403,86 @@ limiter, as predicted. Unfused tuned pair (rmsnorm + word matvec)
 programs re-read the activation row from L2 either way and the
 norm round-trip is only 32 KB. Attention decode 486 us, 276 GB/s,
 1.15x over eager. Evidence: `docs/fixtures/m1-fused-t4-manifest.json`.
+
+## M1 row-blocked q4 matvec: design and expectation (2026-12-11)
+
+Status: design expectation, not a measurement. The candidates are in
+`tools/cuda-prototype/m1_fused_probe.py`; this subsection is replaced with
+T4 numbers once the run lands. Everything below the design description is
+prediction, to be checked against the manifest.
+
+Why one row per program is the limiter. The word-loaded matvec measured
+87.6 us = 119.7 GB/s, 1.24x over byte loads but far below the 175-235 GB/s
+the load-width hypothesis predicted. Each of the 4096 programs streams only
+2 KB of packed weights (512 int32 words) over 4-32 k-iterations and re-reads
+the same 16 KB activation row from L2. Activation traffic is therefore
+4096 x 16 KB = 67.1 MB per matvec, 6.4x the 10.5 MB of weights it exists to
+stream; at an optimistic 1-2 TB/s of L2 bandwidth that alone is 34-67 us,
+comparable to or larger than the 32.8 us weight floor. So the practical
+ceiling for a one-row-per-program matvec is ~50-70 us, and the measured
+87.6 us is consistent with sitting near that L2 roofline plus the latency of
+many short weight streams. The limiter is program shape, not load width.
+
+Design. A row-blocked program computes ROWS_PER_PROGRAM output rows
+(2, 4, 8 or 16) in one launch. Per k-step the kernel loads the activation
+tile once - [BLOCK_WORDS, 8] floats covering 8 x BLOCK_WORDS contiguous
+columns - and broadcasts it across every row in the block; each row loads
+its own packed-word tile [ROWS_PER_PROGRAM, BLOCK_WORDS] and its own
+scales, and keeps its own accumulator, so the store is one vector of
+ROWS_PER_PROGRAM outputs. Weight traffic is unchanged (every row has
+distinct weights); activation traffic drops to 67.1/ROWS_PER_PROGRAM MB
+(4.2 MB at 16), and the per-program weight stream grows by the same factor,
+which is what fills the memory pipeline: 4096/R programs each streaming
+R x 2 KB instead of 4096 programs streaming 2 KB. The sweep is
+ROWS_PER_PROGRAM x BLOCK_WORDS x num_warps, pruned to tiles with at least
+one word per lane (R x BLOCK_WORDS >= 32 x num_warps) and at most 32 fp32
+elements per lane in the [R, BLOCK_WORDS, 8] tile, since that tile is the
+register-pressure term that would otherwise spill. The best schedule is
+gated against the same float64 oracle at rel err <= 1e-4; its per-row
+reduction follows the same order as the one-row word kernel (nibbles, then
+words), so the gate error should be comparable to that kernel's.
+
+Expected bandwidth (weight bytes / time, the same effective-GB/s convention
+as the rest of the probe; to be replaced by measurement):
+
+| R | Activation L2 traffic | Expected time | Expected effective BW |
+| ---: | ---: | ---: | ---: |
+| 2 | 33.5 MB (~17-34 us of L2 time) | 75-85 us | 125-140 GB/s |
+| 4 | 16.8 MB (~8-17 us) | 60-75 us | 140-175 GB/s |
+| 8 | 8.4 MB (~4-8 us) | 45-60 us | 175-235 GB/s |
+| 16 | 4.2 MB (~2-4 us) | 38-50 us | 210-275 GB/s |
+
+The midpoint expectation is R=8-16 at 190-235 GB/s, i.e. 1.6-2.3x the
+one-row kernel and 60-75% of the 320 GB/s peak. At R=16 the activation is
+amortized enough that the kernel should approach the weight-only floor
+(32.8 us = 320 GB/s); landing well above ~50 us would mean something other
+than activation traffic is limiting. If the best row-blocked schedule lands
+below ~140 GB/s, the limiter is not activation reuse but one of: the 32x
+redundant scale fetches inside each [R, BLOCK_WORDS, 8] tile, register
+pressure from that tile, or occupancy loss at R=16 (256 programs over 40
+SMs). The next candidate in that case is a repacked scale layout (one scale
+per column group instead of one per nibble) or a persistent program, not a
+larger ROWS_PER_PROGRAM.
+
+Manifest: the row-blocked result is reported as op `matvec_q4`, schedule
+`triton-words-row-blocked`, with the full `row_sweep` beside it; every
+sweep entry carries its own `rel_err` and `gate_pass`, so selection is
+against measured effective bandwidth and a failed gate marks the candidate
+`failed` exactly like the existing schedules. It is a
+standalone matvec candidate: the existing rmsnorm+matvec results are left
+untouched, and wiring the winning schedule into the two-launch pipeline is
+the follow-up once the sweep has run.
+
+Measured (T4, all gates pass): row blocking loses. Best row-blocked
+candidate (ROWS_PER_PROGRAM=4, BLOCK_WORDS=128, num_warps=4) is
+190.8 us = 55.0 GB/s, 0.51x vs the one-row word kernel in the same
+run (97.1 us, 108.0 GB/s; run-to-run variance vs the earlier
+87.6 us). Sharing the activation tile does not help because the
+activation row already comes from L2; the cost is the larger
+register tile and reduced program count. The expectation table
+above is therefore falsified: program shape in the row direction is
+not the limiter. Remaining candidates for the q4 gap: split-K,
+persistent programs, or accepting ~110-120 GB/s in Triton and
+measuring llama.cpp CUDA kernels for the go/no-go (llama-cpp-python
+wheel install timed out in Colab twice; still open). Evidence:
+`docs/fixtures/m1-row-t4-manifest.json`.

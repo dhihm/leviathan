@@ -1,0 +1,486 @@
+{
+  "format": "lev-manifest-1",
+  "provider": "cuda-triton-prototype",
+  "provider_version": "m1-fused-3",
+  "device": "Tesla T4",
+  "torch_version": "2.14.1+cu130",
+  "triton_version": "3.8.0",
+  "gate_version": "gate-2-float64-oracle",
+  "relative_tolerance": 0.0001,
+  "fixture_digest": "049e5df1538b5f8684cdb74d5556b7d884eee62f29430ef3a309508388d26f3c",
+  "sample_count": 500,
+  "margin_bp": 500,
+  "weight_bytes": 10485760,
+  "ops": [
+    {
+      "op": "rmsnorm+matvec_q4",
+      "max_abs_err": 1.673e-06,
+      "results": [
+        {
+          "index": 0,
+          "schedule": "triton-unfused-byte",
+          "outcome": "qualified",
+          "median_ns": 264474,
+          "effective_gbps": 39.6
+        },
+        {
+          "index": 1,
+          "schedule": "triton-unfused-words",
+          "outcome": "qualified",
+          "median_ns": 115965,
+          "effective_gbps": 90.4
+        },
+        {
+          "index": 2,
+          "schedule": "triton-fused-recompute",
+          "outcome": "qualified",
+          "median_ns": 194520,
+          "effective_gbps": 53.9
+        },
+        {
+          "index": 3,
+          "schedule": "triton-fused-two-launch",
+          "outcome": "qualified",
+          "median_ns": 160389,
+          "effective_gbps": 65.4
+        }
+      ],
+      "word_sweep": [
+        {
+          "block_words": 16,
+          "num_warps": 1,
+          "median_ns": 163891,
+          "effective_gbps": 64.0
+        },
+        {
+          "block_words": 16,
+          "num_warps": 2,
+          "median_ns": 233886,
+          "effective_gbps": 44.8
+        },
+        {
+          "block_words": 16,
+          "num_warps": 4,
+          "median_ns": 397811,
+          "effective_gbps": 26.4
+        },
+        {
+          "block_words": 32,
+          "num_warps": 1,
+          "median_ns": 110976,
+          "effective_gbps": 94.5
+        },
+        {
+          "block_words": 32,
+          "num_warps": 2,
+          "median_ns": 154283,
+          "effective_gbps": 68.0
+        },
+        {
+          "block_words": 32,
+          "num_warps": 4,
+          "median_ns": 231474,
+          "effective_gbps": 45.3
+        },
+        {
+          "block_words": 32,
+          "num_warps": 8,
+          "median_ns": 409273,
+          "effective_gbps": 25.6
+        },
+        {
+          "block_words": 64,
+          "num_warps": 1,
+          "median_ns": 109099,
+          "effective_gbps": 96.1
+        },
+        {
+          "block_words": 64,
+          "num_warps": 2,
+          "median_ns": 128067,
+          "effective_gbps": 81.9
+        },
+        {
+          "block_words": 64,
+          "num_warps": 4,
+          "median_ns": 154172,
+          "effective_gbps": 68.0
+        },
+        {
+          "block_words": 64,
+          "num_warps": 8,
+          "median_ns": 239422,
+          "effective_gbps": 43.8
+        },
+        {
+          "block_words": 128,
+          "num_warps": 1,
+          "median_ns": 97078,
+          "effective_gbps": 108.0
+        },
+        {
+          "block_words": 128,
+          "num_warps": 2,
+          "median_ns": 107605,
+          "effective_gbps": 97.4
+        },
+        {
+          "block_words": 128,
+          "num_warps": 4,
+          "median_ns": 119119,
+          "effective_gbps": 88.0
+        },
+        {
+          "block_words": 128,
+          "num_warps": 8,
+          "median_ns": 150814,
+          "effective_gbps": 69.5
+        }
+      ]
+    },
+    {
+      "op": "attn_decode_mh",
+      "max_abs_err": 5.7e-08,
+      "results": [
+        {
+          "index": 0,
+          "schedule": "eager-pytorch",
+          "outcome": "qualified",
+          "median_ns": 639157,
+          "effective_gbps": 210.0
+        },
+        {
+          "index": 1,
+          "schedule": "triton",
+          "outcome": "qualified",
+          "median_ns": 513475,
+          "effective_gbps": 261.4
+        }
+      ]
+    },
+    {
+      "op": "matvec_q4",
+      "max_abs_err": 1.436e-06,
+      "rows_per_program": 4,
+      "block_words": 128,
+      "num_warps": 4,
+      "results": [
+        {
+          "index": 0,
+          "schedule": "triton-words-row-blocked",
+          "outcome": "qualified",
+          "median_ns": 190793,
+          "effective_gbps": 55.0
+        }
+      ],
+      "row_sweep": [
+        {
+          "rows_per_program": 2,
+          "block_words": 16,
+          "num_warps": 1,
+          "median_ns": 235414,
+          "effective_gbps": 44.5,
+          "rel_err": 2.07e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 2,
+          "block_words": 32,
+          "num_warps": 1,
+          "median_ns": 205492,
+          "effective_gbps": 51.0,
+          "rel_err": 1.78e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 2,
+          "block_words": 32,
+          "num_warps": 2,
+          "median_ns": 241309,
+          "effective_gbps": 43.5,
+          "rel_err": 1.49e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 2,
+          "block_words": 64,
+          "num_warps": 1,
+          "median_ns": 191383,
+          "effective_gbps": 54.8,
+          "rel_err": 1.4e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 2,
+          "block_words": 64,
+          "num_warps": 2,
+          "median_ns": 211659,
+          "effective_gbps": 49.5,
+          "rel_err": 1.27e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 2,
+          "block_words": 64,
+          "num_warps": 4,
+          "median_ns": 239038,
+          "effective_gbps": 43.9,
+          "rel_err": 1.4e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 2,
+          "block_words": 128,
+          "num_warps": 2,
+          "median_ns": 204386,
+          "effective_gbps": 51.3,
+          "rel_err": 1.03e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 2,
+          "block_words": 128,
+          "num_warps": 4,
+          "median_ns": 208947,
+          "effective_gbps": 50.2,
+          "rel_err": 1.2e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 2,
+          "block_words": 128,
+          "num_warps": 8,
+          "median_ns": 250109,
+          "effective_gbps": 41.9,
+          "rel_err": 1.4e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 4,
+          "block_words": 16,
+          "num_warps": 1,
+          "median_ns": 220073,
+          "effective_gbps": 47.6,
+          "rel_err": 2.07e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 4,
+          "block_words": 16,
+          "num_warps": 2,
+          "median_ns": 277219,
+          "effective_gbps": 37.8,
+          "rel_err": 2.12e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 4,
+          "block_words": 32,
+          "num_warps": 1,
+          "median_ns": 197488,
+          "effective_gbps": 53.1,
+          "rel_err": 1.78e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 4,
+          "block_words": 32,
+          "num_warps": 2,
+          "median_ns": 223733,
+          "effective_gbps": 46.9,
+          "rel_err": 1.49e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 4,
+          "block_words": 32,
+          "num_warps": 4,
+          "median_ns": 266165,
+          "effective_gbps": 39.4,
+          "rel_err": 1.67e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 4,
+          "block_words": 64,
+          "num_warps": 2,
+          "median_ns": 201837,
+          "effective_gbps": 52.0,
+          "rel_err": 1.27e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 4,
+          "block_words": 64,
+          "num_warps": 4,
+          "median_ns": 217721,
+          "effective_gbps": 48.2,
+          "rel_err": 1.4e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 4,
+          "block_words": 64,
+          "num_warps": 8,
+          "median_ns": 282507,
+          "effective_gbps": 37.1,
+          "rel_err": 1.62e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 4,
+          "block_words": 128,
+          "num_warps": 4,
+          "median_ns": 190793,
+          "effective_gbps": 55.0,
+          "rel_err": 1.2e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 4,
+          "block_words": 128,
+          "num_warps": 8,
+          "median_ns": 219901,
+          "effective_gbps": 47.7,
+          "rel_err": 1.4e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 8,
+          "block_words": 16,
+          "num_warps": 1,
+          "median_ns": 214427,
+          "effective_gbps": 48.9,
+          "rel_err": 2.07e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 8,
+          "block_words": 16,
+          "num_warps": 2,
+          "median_ns": 264420,
+          "effective_gbps": 39.7,
+          "rel_err": 2.12e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 8,
+          "block_words": 16,
+          "num_warps": 4,
+          "median_ns": 338268,
+          "effective_gbps": 31.0,
+          "rel_err": 1.78e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 8,
+          "block_words": 32,
+          "num_warps": 2,
+          "median_ns": 221750,
+          "effective_gbps": 47.3,
+          "rel_err": 1.49e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 8,
+          "block_words": 32,
+          "num_warps": 4,
+          "median_ns": 259110,
+          "effective_gbps": 40.5,
+          "rel_err": 1.67e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 8,
+          "block_words": 32,
+          "num_warps": 8,
+          "median_ns": 348793,
+          "effective_gbps": 30.1,
+          "rel_err": 1.65e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 8,
+          "block_words": 64,
+          "num_warps": 4,
+          "median_ns": 215353,
+          "effective_gbps": 48.7,
+          "rel_err": 1.4e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 8,
+          "block_words": 64,
+          "num_warps": 8,
+          "median_ns": 256358,
+          "effective_gbps": 40.9,
+          "rel_err": 1.62e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 8,
+          "block_words": 128,
+          "num_warps": 8,
+          "median_ns": 220180,
+          "effective_gbps": 47.6,
+          "rel_err": 1.4e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 16,
+          "block_words": 16,
+          "num_warps": 2,
+          "median_ns": 267061,
+          "effective_gbps": 39.3,
+          "rel_err": 2.12e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 16,
+          "block_words": 16,
+          "num_warps": 4,
+          "median_ns": 340623,
+          "effective_gbps": 30.8,
+          "rel_err": 1.78e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 16,
+          "block_words": 16,
+          "num_warps": 8,
+          "median_ns": 360705,
+          "effective_gbps": 29.1,
+          "rel_err": 1.78e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 16,
+          "block_words": 32,
+          "num_warps": 4,
+          "median_ns": 257949,
+          "effective_gbps": 40.7,
+          "rel_err": 1.67e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 16,
+          "block_words": 32,
+          "num_warps": 8,
+          "median_ns": 360311,
+          "effective_gbps": 29.1,
+          "rel_err": 1.65e-07,
+          "gate_pass": true
+        },
+        {
+          "rows_per_program": 16,
+          "block_words": 64,
+          "num_warps": 8,
+          "median_ns": 265017,
+          "effective_gbps": 39.6,
+          "rel_err": 1.62e-07,
+          "gate_pass": true
+        }
+      ]
+    }
+  ]
+}
