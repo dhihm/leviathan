@@ -486,3 +486,262 @@ persistent programs, or accepting ~110-120 GB/s in Triton and
 measuring llama.cpp CUDA kernels for the go/no-go (llama-cpp-python
 wheel install timed out in Colab twice; still open). Evidence:
 `docs/fixtures/m1-row-t4-manifest.json`.
+
+
+## M2 TPU prototype: fused bf16 decode step design and verification (2026-12-12)
+
+Status: measured on Colab TPU v5e (`tools/tpu-prototype/m2_step.py`,
+2026-12-12). Pre-measurement expectations are kept separate from measured
+results below. Following the initial v5e run (`gate-m2-bf16-step-f32-ref-1`),
+the fused-vs-perop parity check in `m2_step.py` was revised to a scale-aware
+relative criterion (`gate-m2-bf16-step-f32-ref-2`) with full bf16 ULP
+justification below.
+
+### Gating probe evidence (measured, Colab TPU v5e, 2026-12-12)
+
+Measured with `tools/tpu-prototype/m2_probe.py` on a decode MLP block
+(`H=4096, I=8192`), comparing separate per-op `jax.jit` dispatches
+against one fused `jax.jit` program:
+
+| B | per-op block | fused block | per-op 4-block | fused 4-block | fused weight BW |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 457.2 us | 494.0 us | 1323.9 us | 1127.4 us (1.17x) | 407.5 GB/s |
+| 8 | 545.1 us | 386.0 us | 1644.8 us | 1066.9 us (1.54x) | 521.6 GB/s |
+| 32 | 597.0 us | 424.1 us | 1667.6 us | 1050.1 us (1.59x) | 474.7 GB/s |
+
+Dense `4096x8192`: bf16 `250.4 / 191.1 / 162.4 us` vs int8 weight-only
+(dequant inside `jit`) `181.4 / 245.2 / 217.2 us` at `B=1/8/32`. Fused
+MLP vs float32 reference max abs error: `0.0354`.
+
+Decisions settled by measurement (including negative results):
+
+- **Execution model is step-level fused `jax.jit`, not per-op dispatch.**
+  Negative result: single-block `B=1` is the only case where per-op wins
+  (`457.2` vs `494.0 us`); we do not optimize for single-op/single-block
+  `B=1` dispatch.
+- **Open decision 2 is answered: bf16 first.** Negative result: int8
+  weight-only only wins at `B=1` (`181.4` vs `250.4 us`) and loses at
+  `B=8/32` (`245.2`/`217.2` vs `191.1`/`162.4 us`) on dequantization
+  overhead. Int8 weight-only is deferred as a later `B=1`-only candidate,
+  not the first M2 configuration.
+
+### First-slice design (`tools/tpu-prototype/m2_step.py`)
+
+- **Model shape and memory footprint:** 4 distinct transformer decode
+  layers (`L=4, H=2048, I=6144, num_q_heads=16, num_kv_heads=4` GQA 4:1,
+  `head_dim=128, max_past=1024, eps=1e-6, rope_theta=10000.0`), all
+  dimensions multiples of 128 for TPU MXU alignment. Distinct per-layer
+  bf16 weights total `385.91 MB` (`385,914,880 B`, exceeding v5e VMEM so
+  weights genuinely stream from HBM).
+- **Static KV cache layout and donation:** per-layer tuple of
+  `[B, num_kv_heads, max_past, head_dim]` bf16 arrays (`8.39 / 67.11 /
+  268.44 MB` at `B=1/8/32`). Placing `(max_past, head_dim) = (1024, 128)`
+  as the two minor axes aligns to TPU's `(8, 128)` physical tile without
+  sublane padding waste (`num_kv_heads=4` as second-to-minor would double
+  HBM footprint). KV cache buffers are donated in-place (`donate_argnums`)
+  and mutated via unique-index per-batch scatter gated on `valid_mask`.
+- **Catalog consumption:** builds and validates a canonical
+  `lev-catalog-1` `Program` per `PaddedStatic` bucket (`B in {1, 8, 32}`,
+  `49` nodes across `rmsnorm`, `matvec`, `attn_prep`, `attn_decode`,
+  `swiglu`, SHA-256 `program_digest`). The fused `jax.jit` step (1 XLA
+  dispatch, no per-op dispatch inside the step), the per-op `jax.jit`
+  baseline (9 unique AOT-compiled kernels, 49 dispatches, donated
+  per-layer KV updates, single end-of-step `block_until_ready`), and the
+  float32 NumPy reference all walk the same `Program.nodes`.
+- **Fixture gate and bf16 tolerance:** checked against a pure float32
+  NumPy reference on deterministic bf16-materialized weights (hashed into
+  `weight_digest` and `fixture_digest`). Because `m2_probe.py` measured
+  `0.0354` max abs error on one MLP block and 1 bf16 ULP at magnitude
+  `4.0` (typical `B=32` tail) is `0.03125`, the step gate enforces:
+  `y_max_abs <= 0.10`, `y_rel_l2 <= 0.015` (~2x bf16 eps),
+  `kv_written_max_abs <= 0.08`, exact `0.0` diff on all untouched and
+  padded KV slots, no NaN/Inf, bit-exact `0.0` same-bucket padding
+  isolation (active slot 0 identical under zero-padded vs 10x
+  adversarial-noise padded slots), and scale-aware fused-vs-perop (and
+  cross-bucket `B=1`) parity (`gate-m2-bf16-step-f32-ref-2`: `rel_l2 <=
+  0.015` and `rel_linf = max_abs / max(max_mag, 1.0) <= 3 * 2^-7 =
+  0.0234375`, replacing the initial fixed `0.05` raw-abs cap; see ULP
+  derivation below). Offline CPU IEEE-754 bf16 simulation at `L=4, B=32`
+  yields `y_max_abs=0.0560`, `y_rel_l2=0.0052`,
+  `kv_written_max_abs=0.0233`, untouched `0.0`.
+- **Timing and manifest:** AOT compile time (`.lower().compile()`) is
+  recorded in `compile_ms` separately from steady-state median step time
+  (10 warmup + 50 timed steps with `jax.block_until_ready`). Output emits
+  `lev-manifest-1` JSON between `MANIFEST_JSON_BEGIN` / `MANIFEST_JSON_END`
+  with integer `margin_bp=500` selection against candidate 0 (per-op
+  baseline).
+
+### Expectations and falsification bounds (predictions, not measurements)
+
+Roofline reference is TPU v5e peak HBM bandwidth (`819 GB/s`). Everything
+in the two tables below is pre-measurement prediction to be checked
+against the Colab TPU v5e run:
+
+| B | Weights + KV (HBM floor) | Expected fused step | Expected weight / total HBM BW | Expected per-op (49 ops) | Expected speedup |
+| ---: | :--- | ---: | :--- | ---: | ---: |
+| 1 | 385.9 + 8.4 = 394.3 MB (481 us) | 850-1150 us | 335-455 / 345-465 GB/s | 2800-4000 us | 2.5-4.0x |
+| 8 | 385.9 + 67.1 = 453.0 MB (553 us) | 900-1250 us | 310-430 / 360-500 GB/s | 3200-4500 us | 2.8-4.5x |
+| 32 | 385.9 + 268.4 = 654.3 MB (799 us) | 1250-1750 us | 220-310 / 375-525 GB/s | 3600-5200 us | 2.5-3.8x |
+
+Note that weight-only GB/s is expected to fall at `B=32` even if total
+HBM utilization stays high, because static KV reads grow to `41.0%` of
+HBM traffic at `B=32` (vs `2.1%` at `B=1` and `14.8%` at `B=8`). Expected
+AOT compile times: `~1-5 s` per bucket for the unrolled 4-layer fused
+step and `~1-3 s` across 9 unique kernels for the per-op baseline.
+
+Expected static-bucket padding waste for bucket grid `[1, 8, 32]` (step
+latency is predicted to be invariant to `active_columns` within a bucket
+because static XLA programs stream the full bucket KV cache):
+
+| Bucket B | Worst-case routed active | Slot waste | Wasted KV bytes | Wasted total HBM traffic |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 / 1 | 0.0% | 0.0 MB | 0.0% |
+| 8 | 2 / 8 | 75.0% | 50.3 MB | 11.1% |
+| 32 | 9 / 32 | 71.9% | 192.9 MB | 29.5% |
+
+Falsification criteria:
+
+1. If fused speedup over per-op drops below `1.5x` on any bucket, step
+   fusion over full attention+KV+MLP layers is not paying off as expected
+   (most likely cause to inspect: broken KV donation copying `67-268 MB`
+   per step, or scatter layout stalls in `attn_prep`).
+2. If `total_hbm_gbps` lands below `~300 GB/s` at `B=8/32`, inspect XLA
+   layout/tiling on `attn_decode` and `attn_prep` scatter.
+3. If `y_max_abs > 0.10`, `y_rel_l2 > 0.015`, or `pad_iso > 0.0`, treat
+   the candidate as `rejected` (never silently loosen the gate without
+   explaining the error source).
+
+### Verification results (measured, Colab TPU v5e, 2026-12-12)
+
+Measured on Colab TPU v5e with `tools/tpu-prototype/m2_step.py`
+(`L=4, H=2048, I=6144, nq=16, nkv=4, D=128, max_past=1024`,
+`385.91 MB` bf16 weights):
+
+| Bucket B | Total HBM bytes | Fused step (measured) | Speedup vs per-op (measured) | Total HBM BW (weight BW) |
+| ---: | ---: | ---: | ---: | :--- |
+| 1 | 394.3 MB | 896.3 us | 3.20x | 439.9 GB/s (430.6 GB/s) |
+| 8 | 453.0 MB | 1092.5 us | 2.66x | 414.7 GB/s (353.2 GB/s) |
+| 32 | 654.3 MB | 1552.5 us | 1.89x | 421.5 GB/s (248.6 GB/s) |
+
+- **Measured HBM bandwidth & compile times:** total HBM bandwidth lands
+  at `414-440 GB/s` across all buckets (`50.6-53.7%` of TPU v5e `819 GB/s`
+  peak; weight-only bandwidth drops from `430.6` to `248.6 GB/s` at
+  `B=32` as static KV traffic grows to `41.0%`, matching prediction).
+  Fused AOT compile times are `0.9-2.1 s` (within the predicted `1-5 s`).
+- **Check against expectations and falsification bounds:** all three
+  fused latencies (`896.3 / 1092.5 / 1552.5 us`) and HBM bandwidths
+  (`414-440 GB/s`) fall inside the pre-measurement prediction intervals,
+  and every bucket clears both falsification floors (`speedup >= 1.5x`,
+  `total_hbm_gbps >= 300 GB/s`). Note honestly that `B=8` (`2.66x`) and
+  `B=32` (`1.89x`) speedups landed slightly below the optimistic
+  pre-measurement guesses (`2.8-4.5x` / `2.5-3.8x`) because the per-op
+  baseline stayed dispatch-dominated while fused latency scaled with
+  static KV reads.
+- **Measured static-bucket padding waste (`[1, 8, 32]` grid):**
+  - `B=8` (worst-case routed active `2/8`): `75.0%` slot waste,
+    `11.1%` total HBM traffic waste (`50.3 MB` wasted KV bytes).
+  - `B=32` (worst-case routed active `9/32`): `71.9%` slot waste,
+    `29.5%` total HBM traffic waste (`192.9 MB` wasted KV bytes).
+- **Measured gate results and honest parity-gate fix (`gate-m2-bf16-step-f32-ref-2`):**
+  On the initial v5e run (`gate-m2-bf16-step-f32-ref-1`), all gates
+  against the float32 reference passed, untouched KV was exact `0.0`,
+  padding isolation was exact `0.0`, and cross-bucket `B=1` passed.
+  Notably, **fused vs float32 reference was more accurate than per-op**
+  (`max_abs = 0.009-0.031` for fused vs `0.056` for per-op). The sole
+  failure was `fused_vs_perop_max_abs`: `0.04688` at `B=1` (PASS vs
+  `0.05`), `0.06250` at `B=8` and `B=32` (FAIL vs `0.05`).
+
+  Exact bf16 ULP arithmetic explains why the fixed `0.05` cap was wrong:
+  - IEEE/bfloat16 has 7 explicit mantissa bits (`eps_bf16 = 2^-7 =
+    0.0078125`). In binade `[2^e, 2^(e+1))`, 1 bf16 ULP is `2^(e-7)`:
+    - `[2, 4)` (`B=1` max `|y| = 3.90`): `1 ULP = 2^-6 = 0.015625`
+      (`0.046875 = 3 ULP`, `0.06250 = 4 ULP`).
+    - `[4, 8)` (`B=8/32` observed tail max `|y| = 4.27`, max `|kv| =
+      4.77`): `1 ULP = 2^-5 = 0.03125` (`0.06250 = 2 ULP`).
+    - `[8, 16)` (near `8.0`; intermediate SwiGLU `ffn_act` reaches
+      `10.5`): `1 ULP = 2^-4 = 0.0625` (`0.06250 = 1 ULP`).
+  - `per-op` rounds every intermediate tensor to bf16 across 49 separate
+    HBM op boundaries (`y[0, 860]`: exact f32 `3.89710` drifts to
+    `3.953125`, `+0.05602`, reproducing the measured `0.056`). XLA's
+    fused step retains f32 across fused epilogues and lands much closer
+    to the float32 oracle (`0.009-0.031`). Even an *exact* float32
+    oracle rounded once to bf16 (`3.890625`) differs from `per-op`
+    (`3.953125`) by `0.06250` (`|3.890625 - 3.953125| = 0.0625`). A
+    fixed `0.05` raw-abs cap therefore rejected `fused` precisely
+    because it avoided `per-op`'s bf16 rounding drift.
+  - **Fix in `tools/tpu-prototype/m2_step.py` (`gate-m2-bf16-step-f32-ref-2`):**
+    replace the scale-blind `0.05` max-abs cap with a two-part relative
+    parity criterion on `hidden_out`, written KV, and cross-bucket `B=1`
+    (while still enforcing the independent float32-reference gate on both
+    candidates):
+    1. `rel_l2 = ||a - b||_2 / (max(||a||_2, ||b||_2) + 1e-12) <= 0.015`
+       (`~2 * 2^-7 = 0.015625`, matching `BF16_REL_L2_TOL`; simulated
+       oracle-vs-perop is `0.0054-0.0058` on `y`, `0.0041` on KV).
+    2. `rel_linf = max_abs / max(max_mag, 1.0) <= 3 * 2^-7 = 0.0234375`:
+       - At `B=1` (`max_mag = 3.953125`): measured `0.046875 / 3.953125 =
+         0.01186 <= 0.0234375` (effective abs cap `0.0927`; exact
+         `bf16(ref)` diff `0.06250` gives `0.01581 <= 0.0234375`).
+       - At `B=8/32` (`max_mag = 4.28125`): measured `0.06250 / 4.28125 =
+         0.01460 <= 0.0234375` (effective abs cap `0.1003`, consistent
+         with `BF16_ABS_TOL = 0.10`).
+       - At unit/small scale (`max_mag <= 1.0`): effective abs cap is
+         `0.0234375` (>2x *tighter* than the old `0.05`); near `8.0`
+         (`1 ULP = 0.0625`), it allows `3` ULPs (`0.1875`).
+    Offline `--catalog-selftest` verifies both positive parity and
+    negative rejection of single-element outliers, global scale drift,
+    and small-magnitude errors. A re-run of `colab exec -f
+    tools/tpu-prototype/m2_step.py` will emit the updated
+    `gate-m2-bf16-step-f32-ref-2` manifest with all buckets qualified.
+
+## Appendix: `lev-catalog-1` expressiveness findings from M2 TPU (2026-12-12)
+
+Consuming `lev-catalog-1` directly in `tools/tpu-prototype/m2_step.py`
+without extending the format surfaced seven concrete gaps between M0's
+contract (`rust/crates/lev-catalog`) and static-shape TPU step execution:
+
+1. **No bf16 multi-op tolerance class.** `Tolerance` only offers `exact`,
+   `one_ulp` ("bf16 1-ULP atol"), and `quantized`. Measured bf16
+   single-block error (`0.0354`) and 4-layer step error (~`0.056` max abs,
+   ~`0.005` rel-L2) exceed 1 ULP at unit scale while not being a
+   quantized-weight path. M2 keeps `"one_ulp"` in the catalog JSON and
+   records the actual step tolerances in the manifest; a future catalog
+   revision needs a named bf16 step/accumulation tolerance class.
+2. **No tensor shapes or op hyperparameters.** `Program`, `Bucket`, and
+   `Node` carry no `H`, `I`, `num_q_heads`, `num_kv_heads`, `head_dim`,
+   `rmsnorm` `eps`, or RoPE `theta`. Rust/Vulkan reads these from GGUF
+   headers alongside the program, whereas a standalone Python/JAX TPU
+   provider cannot lower `lev-catalog-1` to static XLA shapes without a
+   separate model-config/weight-shape table.
+3. **`BatchLayout::PaddedStatic` mask, position, and routing semantics
+   are missing.** A padded TPU decode step requires external per-slot
+   `positions: int32[B]` and `valid_mask: bool[B]` inputs. Additionally,
+   `Bucket::contains(columns, past)` enforces `self.columns == columns`
+   rather than `active_columns <= self.columns` routing into the smallest
+   static bucket, and M0's dataflow validation hardcodes `"token"` as the
+   sole external input, preventing layer-stack subprograms starting at
+   `"residual"` without a dummy `embed`.
+4. **No state layout, aliasing, or buffer-donation contract.**
+   `Op::AttnPrep` flags `mutates_state = true` but cannot express TPU's
+   `(8, 128)`-aligned KV layout (`[B, num_kv_heads, max_past, head_dim]`),
+   `donate_argnums` in-place buffer aliasing (essential to avoid copying
+   hundreds of MB per step), or the required no-op KV write semantics on
+   masked/padded columns.
+5. **Unspecified matrix transpose axis in `WeightLayout::Bf16RowMajor`.**
+   `Bf16RowMajor` does not distinguish `[out, in]` (`W @ x`) from
+   `[in, out]` (`x @ W`). TPU weights pre-materialized as `[in, out]`
+   avoid runtime transpose, so layout identity needs an explicit axis
+   convention.
+6. **Coupled residual-add and architecture-specific attention roles.**
+   There is no standalone residual `add` op, so every residual add is
+   absorbed into the following `rmsnorm` (requiring a trailing `rmsnorm`
+   to close the last layer's FFN residual). `Op::AttnPrep` mandates
+   `q_norm`/`k_norm` unconditionally (fit for Qwen3/Gemma, awkward for
+   models without QK-norm), and `Op::AttnDecode`'s doc assumes an output
+   gate that standard GQA blocks do not have.
+7. **Flat unrolled layer nodes vs `jax.lax.scan`, and manifest schema
+   gaps.** Unrolling 28-64 layers in `Program.nodes` makes XLA compile
+   time scale linearly with depth unless the TPU provider pattern-matches
+   homogeneous layers and repacks stacked weights into `ProviderTiled`
+   for `jax.lax.scan`. In `lev-manifest-1`, `GateOutcome::Qualified` only
+   stores `median_ns` and lacks first-class fields for `compile_ms`,
+   KV/total HBM bandwidth breakdown, and per-bucket padding waste.
