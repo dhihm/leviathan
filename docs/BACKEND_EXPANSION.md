@@ -745,3 +745,94 @@ contract (`rust/crates/lev-catalog`) and static-shape TPU step execution:
    for `jax.lax.scan`. In `lev-manifest-1`, `GateOutcome::Qualified` only
    stores `median_ns` and lacks first-class fields for `compile_ms`,
    KV/total HBM bandwidth breakdown, and per-bucket padding waste.
+
+## CUDA provider first slice: hand dp4a Q4 matvec and `lev-cuda` (2026-12-14)
+
+Status: kernel source, Rust `lev-cuda` crate, and verification harness
+implemented on `feat/cuda-provider`; offline unit tests and `--selftest`
+verified on a CPU-only host; GPU-side PTX execution and timing verification via
+`tools/cuda-prototype/verify_provider.py` remain to be run on a CUDA host
+(Colab T4/L4/A100 or local NVIDIA GPU).
+
+### Motivating measurement (M1, Colab T4, `tools/cuda-prototype/m1_beat_llama.py`)
+
+The M1 hand-written CUDA `dp4a` Q4 matvec (`R = 8` rows/warp, 16-byte `uint4`
+loads per 32-weight group, per-group symmetric int8 activation quantization)
+measured **52.2 us / 200.8 GB/s effective** at `4096x4096` on Colab T4
+including activation quantization, beating llama.cpp's implied `146.9 GB/s` and
+the Triton word-loaded prototype (`119.7 GB/s`). This resolves the open CUDA
+emitter decision in favor of compiled PTX + direct `libcuda` Driver API FFI
+rather than carrying a Python/Triton runtime dependency.
+
+### First-slice components
+
+- **Generalized CUDA kernel (`tools/cuda-prototype/dp4a_matvec.cu`):**
+  generalizes the M1 prototype from hardcoded `4096x4096` to arbitrary
+  `m > 0`, `k > 0` (`k % 32 == 0`), adding tail-row handling (`m % 8 != 0`),
+  multi-block `quant_x` (`k > 4096`), zero-activation scale guarding, and
+  versioned weight layout `cuda-q4-g32-u4off8-v1` (signed 4-bit weights in
+  `[-8, 7]` offset by `+8`, even column in low nibble, odd column in high
+  nibble, per-group-32 fp32 scales). Requires `sm_61+` for `__dp4a` (default
+  PTX build target `sm_75`, which forward-JITs on `sm_80+`).
+- **Rust crate (`rust/crates/lev-cuda/`):**
+  - **Zero third-party dependencies:** dynamically opens `libcuda.so.1` /
+    `libcuda.so` / `nvcuda.dll` (or `LEV_CUDA_LIB`) via OS dynamic-linker
+    primitives (`dlopen`/`dlsym` on Unix, `LoadLibraryA`/`GetProcAddress` on
+    Windows), keeping `rust/DEPENDENCIES.md` unchanged and requiring no
+    link-time CUDA SDK.
+  - **Driver API & PTX loading (`ffi.rs`, `ctx.rs`):** wraps primary context
+    retention (`cuDevicePrimaryCtxRetain` / `cuDevicePrimaryCtxRelease_v2`),
+    device capability queries (`sm_version`, `supports_dp4a`, peak DRAM
+    bandwidth), `cuModuleLoadDataEx` with strict NUL termination and 64 KiB JIT
+    info/error log capture, RAII `DeviceBuf` (`cuMemAlloc_v2` / `cuMemcpy*`),
+    and `CudaEvent` GPU timing.
+  - **`MatvecQ4` runner (`matvec.rs`, `pack.rs`):** loads `quant_x` and
+    `dp4a_rows_r8` from PTX bytes/files (or invokes `nvcc --ptx`), enforces
+    `sm >= 6.1` and 16-byte `uint4` weight alignment, manages reusable
+    activation quantization scratch (`qxe`, `qxo`, `sx`, `sumq`), exposes both
+    separated (`quantize_x_device` + `launch_matvec_device`) and combined
+    (`run_device`, `run_on_weights`, `run_host`, `benchmark`) entry points, and
+    provides CPU packing/unpacking, launch geometry, and fp64/dp4a-sim
+    reference routines. Includes `examples/matvec_q4.rs` as a thin fixture CLI
+    for cross-language GPU verification.
+  - **Catalog `ProviderDecl` (`provider.rs`):** `lev-catalog` has zero
+    dependencies, so the dependency direction `lev-cuda -> lev-catalog` is
+    acyclic. Because `feat/catalog-provider-interface` is not yet merged onto
+    this branch, `lev_cuda::ProviderDecl` mirrors `lev_catalog::ProviderDecl`'s
+    exact fields (`name`, `version`, `ops`, `buckets`) and `validate`/`covers`
+    semantics over `lev_catalog::{Op, Bucket, Program}`, declaring
+    `name = "cuda"`, `version = "0.1.0"`, `ops = [Op::Matvec]`, and
+    `buckets = [Bucket { columns: 1, layout: Single, max_past: 4096 }]`, plus
+    `check_program` enforcement for `Int8Grouped`/`F32`/`Quantized` numerics
+    and `WeightLayout::ProviderTiled` (`cuda-q4-g32-u4off8-v1`). Once
+    `feat/catalog-provider-interface` merges, `lev_cuda::ProviderDecl` swaps to
+    `pub use lev_catalog::ProviderDecl` without changing callers.
+- **Verification harness (`tools/cuda-prototype/verify_provider.py`):**
+  - Offline (`--selftest`): verifies launch grid math, `cuda-q4-g32-u4off8-v1`
+    pack/unpack roundtrip, dp4a-sim vs float64 accuracy across edge/tail/zero-x
+    shapes (`1x32`, `7x64`, `8x128`, `9x1024`, `17x1056`, `65x4128`,
+    `17x128` zero-x), negative rejection of tampered and NaN outputs, and
+    `cargo test -p lev-cuda`.
+  - GPU mode (default on a CUDA host): compiles `dp4a_matvec.cu` via
+    `nvcc -O3 -arch=sm_XY --ptx`, exercises the same `libcuda` Driver API PTX
+    loading and launch path across 9 shapes (`1x32` through `4096x11008`,
+    including tail rows and zero-x) under a two-tier gate (`vs_f64`:
+    `rel_l2 <= 0.025`, `rel_linf <= 0.045`; `vs_dp4a_sim`: `max_abs <= 1e-4`,
+    `rel_l2 <= 1e-5`), benchmarks `4096x4096` (`+quant` and `noquant`) against
+    the M1 T4 reference (`52.2 us / 200.8 GB/s`), and when `cargo` is present
+    runs `lev-cuda`'s `matvec_q4` example on shared binary fixtures checking
+    GPU output parity (`max_abs <= 1e-6`).
+
+### Offline verification results (2026-12-14, CPU-only host)
+
+- `cargo test --manifest-path rust/Cargo.toml -p lev-cuda`: **8/8 passed**
+  (packing/unpacking, launch geometry, dp4a-sim vs fp64 across edge shapes,
+  zero-x guard, PTX NUL termination & kernel checks, `nvcc` arch floor
+  `sm_61`, `ProviderDecl` coverage & negative rejections, clean missing
+  `libcuda` error).
+- `python3 tools/cuda-prototype/verify_provider.py --selftest`: **PASS**
+  (all 7 offline shapes within gate, tampered/NaN negative checks rejected,
+  Rust unit tests passing).
+- Next step on GPU host: run `python3 tools/cuda-prototype/verify_provider.py`
+  (optionally `--emit-ptx rust/crates/lev-cuda/src/dp4a_matvec.ptx`) on Colab
+  T4/L4/A100 to record measured PTX-via-`libcuda` correctness and bandwidth.

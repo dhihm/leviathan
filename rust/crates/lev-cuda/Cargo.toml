@@ -1,0 +1,9 @@
+[package]
+name = "lev-cuda"
+description = "CUDA compute provider (dynamic libcuda FFI, PTX loading, dp4a Q4 matvec)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lev-catalog = { path = "../lev-catalog" }
