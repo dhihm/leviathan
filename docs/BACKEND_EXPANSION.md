@@ -836,3 +836,94 @@ rather than carrying a Python/Triton runtime dependency.
 - Next step on GPU host: run `python3 tools/cuda-prototype/verify_provider.py`
   (optionally `--emit-ptx rust/crates/lev-cuda/src/dp4a_matvec.ptx`) on Colab
   T4/L4/A100 to record measured PTX-via-`libcuda` correctness and bandwidth.
+
+## 2026-12-14 — Whole-Model Parity Slice on CUDA (`feat/cuda-whole-model`)
+
+### Verified baseline
+
+- `lev-cuda` `dp4a_rows_r8` + `quant_x` matvec is GPU-verified on Colab T4:
+  all 9 verification shapes pass, and `4096x4096` runs in **55.2 us / 189.8 GB/s**
+  including activation quantization, beating llama.cpp's implied **146.9 GB/s**.
+
+### Target model & baseline
+
+- **Model:** `Qwen2.5-1.5B-Instruct` (Q4_0 GGUF, matching the llama.cpp baseline:
+  28 layers, `hidden_size = 1536`, `intermediate_size = 8960`,
+  `num_attention_heads = 12`, `num_key_value_heads = 2`, `head_dim = 128`,
+  `vocab_size = 151936`, `rms_norm_eps = 1e-6`, `rope_theta = 1e6`, QKV biases,
+  tied `token_embd.weight` / `output.weight` when `output.weight` is absent).
+- **Throughput target:** single-token decode **`> 137.7 tok/s`** on Colab T4
+  (llama.cpp baseline).
+
+### Ops required beyond `dp4a` matvec
+
+1. **Embedding lookup (`embed_q4_0` / `embed_f16`):** gather one row `x[0..D]`
+   from `token_embd.weight` for the current token id.
+2. **RMSNorm (`rmsnorm_f32`):** warp/block reduction for `inv_rms = rsqrt(mean(x^2) + eps)`
+   followed by `y[i] = x[i] * inv_rms * w[i]`.
+3. **Bias add & residual add (`add_bias_f32`, `add_residual_f32`):** Qwen2.5
+   requires Q/K/V projection biases; residual connections after attention output
+   and MLP down projection.
+4. **RoPE + KV-cache append (`rope_and_kv_store`):** NeoX/half-split rotary
+   embedding `(x[i], x[i + head_dim/2])` at `pos` with `rope_theta` applied in
+   place to `Q` and `K`, and writing rotated `K` and `V` into the layer's KV
+   cache slot for `pos`.
+5. **GQA decode attention (`attn_decode_gqa`):** one block per query head
+   (`num_q_heads = 12`, mapped to `kv_head = q_head / gqa_ratio`), computing
+   `dot(q, k_t) / sqrt(head_dim)` over `t in [0..pos]`, numerically stable
+   softmax, and weighted sum over `v_t` into `attn_out[num_q_heads, head_dim]`.
+6. **SwiGLU (`swiglu_f32`):** elementwise `out[i] = silu(gate[i]) * up[i]`
+   where `silu(x) = x / (1 + exp(-x))`, feeding `down_proj` matvec.
+7. **LM head + Argmax (`dp4a_rows_r8` + `argmax_f32`):** project final
+   normalized hidden state to `vocab_size` logits and compute greedy next token
+   on device (with optional host copy of logits for parity gating).
+
+### KV cache layout
+
+- Contiguous device buffer per layer (or single flat buffer indexed by
+  `[layer, max_seq, n_kv_heads, head_dim]`) stored in `fp16` (`__half`) to halve
+  KV bandwidth during decode while keeping accumulation in `fp32`.
+- Token-major within each layer (`[layer][pos][kv_head][d]`) makes appending
+  at `pos` a coalesced write and keeps each `(pos, kv_head)` vector contiguous
+  for warp-level dot products in `attn_decode_gqa`.
+
+### Parity gate & verification plan
+
+- **Self-contained prototype:** `tools/cuda-prototype/whole_model.cu` holds all
+  CUDA kernels (reusing `quant_x` and `dp4a_rows_r8` from `dp4a_matvec.cu` plus
+  the missing ops and a single C-callable `lev_decode_step` host launcher to
+  eliminate Python per-op launch overhead).
+- **Single-file Colab driver:** `tools/cuda-prototype/whole_model.py` embeds
+  `whole_model.cu` verbatim so `colab exec -f tools/cuda-prototype/whole_model.py`
+  runs standalone on T4 without extra repo files. It:
+  1. Downloads a `Qwen2.5-1.5B` Q4_0 GGUF (overridable via `--gguf` / `--repo` / `--file`).
+  2. Parses GGUF metadata and tensors via a built-in minimal GGUF v2/v3 reader
+     (no external `gguf` package required) and repacks Q4_0 blocks from GGUF
+     split-half nibbles into `cuda-q4-g32-u4off8-v1` even/odd nibbles.
+  3. Runs prefill + decode on T4 via `ctypes` against the compiled `.so`.
+  4. Gates next-token parity and logits (top-1 match, top-5 overlap, cosine
+     similarity, max abs diff) against a reference (`llama-cli` / `llama-perplexity`
+     or `transformers` FP16/BF16 reference when available, or a saved reference
+     JSON/NPZ) and reports measured decode `tok/s` vs llama.cpp's `137.7 tok/s`.
+  5. Includes `--selftest` for offline CPU verification (GGUF parser roundtrip,
+     Q4_0-to-`cuda-q4-g32-u4off8-v1` nibble repacking, RoPE/SwiGLU/RMSNorm/GQA
+     reference checks, and embedded `.cu` sync check).
+
+### Measured result (Colab T4, 2026-12-14)
+
+- First correct whole-model run: **131.8 tok/s** (63 tokens in 0.478 s),
+  0.96x the llama.cpp baseline. Output for prompt
+  `The capital of France is` was coherent greedy text
+  (` Paris. The capital of Germany is Berlin. ...`).
+- After CUDA graph capture of the full decode step, kernel fusion
+  (QKV, gate/up+SwiGLU+quant, attention+quant, lm_head+argmax stage 1),
+  small-M grid re-shape, and native fp16 weight scales:
+  **159.5 tok/s** (63 tokens in 0.395 s), **1.16x llama.cpp's 137.7 tok/s**,
+  with identical greedy output text.
+- Caveats: single short-context 63-token bench, not a long-context or
+  repeated-median measurement. `output.weight` ships as Q6_K in this GGUF
+  and is dequantized then requantized to the lev q4 format
+  (repack cosine 0.99684), so numerics are not bit-identical to
+  llama.cpp's Q6_K lm_head path. This is a prototype driver
+  (`ctypes` + standalone `.cu`), not yet wired into the `lev-cuda`
+  provider or the catalog selection loop.
