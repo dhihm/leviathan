@@ -1,0 +1,427 @@
+{
+  "format": "lev-manifest-1",
+  "catalog_format": "lev-catalog-1",
+  "provider": "tpu-jax-prototype",
+  "provider_version": "m2-step-1",
+  "device": "TPU v5 lite",
+  "backend": "tpu",
+  "jax_version": "0.11.2",
+  "gate_version": "gate-m2-bf16-step-f32-ref-2",
+  "tolerance": {
+    "catalog_class": "one_ulp",
+    "bf16_eps": 0.0078125,
+    "bf16_abs_tol": 0.1,
+    "bf16_rel_l2_tol": 0.015,
+    "bf16_kv_abs_tol": 0.08,
+    "fused_vs_perop_rel_l2_tol": 0.015,
+    "fused_vs_perop_rel_linf_tol": 0.0234375,
+    "justification": "Float32-reference gate uses BF16_ABS_TOL=0.10, BF16_REL_L2_TOL=0.015 (~2*eps_bf16), BF16_KV_ABS_TOL=0.08, and exact 0.0 untouched-KV / padding-isolation invariants. Fused-vs-perop parity uses scale-aware relative bounds (rel_l2 <= 0.015 ~ 2*2^-7, rel_linf = max_abs/max(max_mag,1) <= 3*2^-7 = 0.0234375) because per-op truncates to bf16 across 49 HBM boundaries (0.056 max abs vs f32 ref) while XLA fused stays closer to f32 (0.009-0.031); the resulting 0.0625 bf16-grid difference is 4 ULP in [2,4), 2 ULP in [4,8), 1 ULP near 8.0, and rel_linf 0.0146 <= 0.0234375."
+  },
+  "fixture_digest": "8759b48dd6c12b56a12a8b9b55b1aaa41f09654f73086d0be424711232e06254",
+  "weight_digest": "119e983cca79da9d54da7062401bea4ebee00cdd52bdb419217c30191891651b",
+  "sample_count": 50,
+  "warmup_count": 10,
+  "margin_bp": 500,
+  "model": {
+    "layers": 4,
+    "hidden_size": 2048,
+    "intermediate_size": 6144,
+    "num_q_heads": 16,
+    "num_kv_heads": 4,
+    "head_dim": 128,
+    "max_past": 1024,
+    "eps": 1e-06,
+    "rope_theta": 10000.0,
+    "activation_dtype": "bf16",
+    "accumulation_dtype": "f32",
+    "weight_layout": "bf16_row_major",
+    "kv_layout": "[B, num_kv_heads, max_past, head_dim] per layer (donated tuple)"
+  },
+  "weight_bytes": 385914880,
+  "op_inventory": [
+    "attn_decode",
+    "attn_prep",
+    "matvec",
+    "rmsnorm",
+    "swiglu"
+  ],
+  "node_count": 49,
+  "all_gates_pass": true,
+  "buckets": [
+    {
+      "bucket": {
+        "columns": 1,
+        "layout": "padded_static",
+        "max_past": 1024
+      },
+      "program_digest": "d9d75ed13ae5b3a689edd790e8c9c5d7f68a199f30edada07d00d442da24a24c",
+      "kv_bytes": 8388608,
+      "total_hbm_bytes": 394303488,
+      "gate": {
+        "per_op": {
+          "pass": true,
+          "rejection_reason": null,
+          "finite": true,
+          "y_max_abs": 0.056021,
+          "y_rel_linf": 0.014375,
+          "y_rel_l2": 0.005126,
+          "kv_written_max_abs": 0.016366,
+          "kv_untouched_max_abs": 0.0
+        },
+        "fused": {
+          "pass": true,
+          "rejection_reason": null,
+          "finite": true,
+          "y_max_abs": 0.009166,
+          "y_rel_linf": 0.002352,
+          "y_rel_l2": 0.002142,
+          "kv_written_max_abs": 0.014365,
+          "kv_untouched_max_abs": 0.0
+        },
+        "fused_vs_perop_max_abs": 0.046875,
+        "fused_vs_perop_rel_linf": 0.011858,
+        "fused_vs_perop_rel_l2": 0.005573,
+        "fused_vs_perop_y": {
+          "pass": true,
+          "finite": true,
+          "max_abs": 0.046875,
+          "max_mag": 3.953125,
+          "rel_linf": 0.011858,
+          "rel_l2": 0.005573,
+          "ulp_at_max_mag": 0.015625,
+          "max_abs_in_peak_ulps": 3.0,
+          "rejection_reason": null
+        },
+        "fused_vs_perop_kv": {
+          "pass": true,
+          "finite": true,
+          "max_abs": 0.016602,
+          "max_mag": 3.484375,
+          "rel_linf": 0.004765,
+          "rel_l2": 0.004258,
+          "ulp_at_max_mag": 0.015625,
+          "max_abs_in_peak_ulps": 1.06,
+          "rejection_reason": null
+        },
+        "fused_vs_perop_pass": true,
+        "padding_isolation_y_max_abs": 0.0,
+        "padding_isolation_kv_max_abs": 0.0,
+        "padding_isolation_untouched_max_abs": 0.0,
+        "padding_isolation_pass": true,
+        "cross_bucket_b1_max_abs": null,
+        "cross_bucket_b1_parity": null,
+        "cross_bucket_b1_pass": true
+      },
+      "results": [
+        {
+          "index": 0,
+          "schedule": "jax-per-op-baseline",
+          "outcome": "qualified",
+          "median_ns": 2892030,
+          "step_us": 2892.0,
+          "compile_ms": 814.4,
+          "unique_kernels": 9,
+          "dispatches_per_step": 49,
+          "weight_gbps": 133.4,
+          "effective_gbps": 133.4,
+          "total_hbm_gbps": 136.3
+        },
+        {
+          "index": 1,
+          "schedule": "jax-fused-step-donated-kv",
+          "outcome": "qualified",
+          "median_ns": 869590,
+          "step_us": 869.6,
+          "compile_ms": 929.6,
+          "unique_kernels": 1,
+          "dispatches_per_step": 1,
+          "weight_gbps": 443.8,
+          "effective_gbps": 443.8,
+          "total_hbm_gbps": 453.4,
+          "speedup_vs_baseline": 3.33
+        }
+      ],
+      "selected_index": 1,
+      "selected_schedule": "jax-fused-step-donated-kv",
+      "padding_waste": {
+        "bucket_columns": 1,
+        "min_routed_active": 1,
+        "worst_case_slot_waste_frac": 0.0,
+        "worst_case_kv_waste_bytes": 0,
+        "worst_case_hbm_waste_frac": 0.0,
+        "measured_active_cases": [
+          {
+            "active_columns": 1,
+            "slot_waste_frac": 0.0,
+            "kv_waste_bytes": 0,
+            "hbm_waste_frac": 0.0,
+            "fused_step_us": 869.6,
+            "us_per_active_token": 869.6
+          }
+        ]
+      }
+    },
+    {
+      "bucket": {
+        "columns": 8,
+        "layout": "padded_static",
+        "max_past": 1024
+      },
+      "program_digest": "b15c1d66f5672e5ea5ae6441d909f6f53615d3a04ac7ef63b66fc3799e3bf0d8",
+      "kv_bytes": 67108864,
+      "total_hbm_bytes": 453023744,
+      "gate": {
+        "per_op": {
+          "pass": true,
+          "rejection_reason": null,
+          "finite": true,
+          "y_max_abs": 0.05602,
+          "y_rel_linf": 0.013109,
+          "y_rel_l2": 0.005053,
+          "kv_written_max_abs": 0.021207,
+          "kv_untouched_max_abs": 0.0
+        },
+        "fused": {
+          "pass": true,
+          "rejection_reason": null,
+          "finite": true,
+          "y_max_abs": 0.026393,
+          "y_rel_linf": 0.006176,
+          "y_rel_l2": 0.003788,
+          "kv_written_max_abs": 0.019089,
+          "kv_untouched_max_abs": 0.0
+        },
+        "fused_vs_perop_max_abs": 0.0625,
+        "fused_vs_perop_rel_linf": 0.014599,
+        "fused_vs_perop_rel_l2": 0.006044,
+        "fused_vs_perop_y": {
+          "pass": true,
+          "finite": true,
+          "max_abs": 0.0625,
+          "max_mag": 4.28125,
+          "rel_linf": 0.014599,
+          "rel_l2": 0.006044,
+          "ulp_at_max_mag": 0.03125,
+          "max_abs_in_peak_ulps": 2.0,
+          "rejection_reason": null
+        },
+        "fused_vs_perop_kv": {
+          "pass": true,
+          "finite": true,
+          "max_abs": 0.03125,
+          "max_mag": 3.859375,
+          "rel_linf": 0.008097,
+          "rel_l2": 0.004298,
+          "ulp_at_max_mag": 0.015625,
+          "max_abs_in_peak_ulps": 2.0,
+          "rejection_reason": null
+        },
+        "fused_vs_perop_pass": true,
+        "padding_isolation_y_max_abs": 0.0,
+        "padding_isolation_kv_max_abs": 0.0,
+        "padding_isolation_untouched_max_abs": 0.0,
+        "padding_isolation_pass": true,
+        "cross_bucket_b1_max_abs": 0.023438,
+        "cross_bucket_b1_parity": {
+          "pass": true,
+          "finite": true,
+          "max_abs": 0.023438,
+          "max_mag": 3.90625,
+          "rel_linf": 0.006,
+          "rel_l2": 0.004339,
+          "ulp_at_max_mag": 0.015625,
+          "max_abs_in_peak_ulps": 1.5,
+          "rejection_reason": null
+        },
+        "cross_bucket_b1_pass": true
+      },
+      "results": [
+        {
+          "index": 0,
+          "schedule": "jax-per-op-baseline",
+          "outcome": "qualified",
+          "median_ns": 2916300,
+          "step_us": 2916.3,
+          "compile_ms": 1947.0,
+          "unique_kernels": 9,
+          "dispatches_per_step": 49,
+          "weight_gbps": 132.3,
+          "effective_gbps": 132.3,
+          "total_hbm_gbps": 155.3
+        },
+        {
+          "index": 1,
+          "schedule": "jax-fused-step-donated-kv",
+          "outcome": "qualified",
+          "median_ns": 1140170,
+          "step_us": 1140.2,
+          "compile_ms": 1508.9,
+          "unique_kernels": 1,
+          "dispatches_per_step": 1,
+          "weight_gbps": 338.5,
+          "effective_gbps": 338.5,
+          "total_hbm_gbps": 397.3,
+          "speedup_vs_baseline": 2.56
+        }
+      ],
+      "selected_index": 1,
+      "selected_schedule": "jax-fused-step-donated-kv",
+      "padding_waste": {
+        "bucket_columns": 8,
+        "min_routed_active": 2,
+        "worst_case_slot_waste_frac": 0.75,
+        "worst_case_kv_waste_bytes": 50331648,
+        "worst_case_hbm_waste_frac": 0.1111,
+        "measured_active_cases": [
+          {
+            "active_columns": 2,
+            "slot_waste_frac": 0.75,
+            "kv_waste_bytes": 50331648,
+            "hbm_waste_frac": 0.1111,
+            "fused_step_us": 1067.0,
+            "us_per_active_token": 533.5
+          },
+          {
+            "active_columns": 8,
+            "slot_waste_frac": 0.0,
+            "kv_waste_bytes": 0,
+            "hbm_waste_frac": 0.0,
+            "fused_step_us": 1140.2,
+            "us_per_active_token": 142.5
+          }
+        ]
+      }
+    },
+    {
+      "bucket": {
+        "columns": 32,
+        "layout": "padded_static",
+        "max_past": 1024
+      },
+      "program_digest": "670de8c8b6f24ae90ee3fac39b65f99d80374c35002b31298e618d45794dd9bd",
+      "kv_bytes": 268435456,
+      "total_hbm_bytes": 654350336,
+      "gate": {
+        "per_op": {
+          "pass": true,
+          "rejection_reason": null,
+          "finite": true,
+          "y_max_abs": 0.05602,
+          "y_rel_linf": 0.013109,
+          "y_rel_l2": 0.005173,
+          "kv_written_max_abs": 0.027718,
+          "kv_untouched_max_abs": 0.0
+        },
+        "fused": {
+          "pass": true,
+          "rejection_reason": null,
+          "finite": true,
+          "y_max_abs": 0.031231,
+          "y_rel_linf": 0.007308,
+          "y_rel_l2": 0.003799,
+          "kv_written_max_abs": 0.016592,
+          "kv_untouched_max_abs": 0.0
+        },
+        "fused_vs_perop_max_abs": 0.0625,
+        "fused_vs_perop_rel_linf": 0.014599,
+        "fused_vs_perop_rel_l2": 0.006202,
+        "fused_vs_perop_y": {
+          "pass": true,
+          "finite": true,
+          "max_abs": 0.0625,
+          "max_mag": 4.28125,
+          "rel_linf": 0.014599,
+          "rel_l2": 0.006202,
+          "ulp_at_max_mag": 0.03125,
+          "max_abs_in_peak_ulps": 2.0,
+          "rejection_reason": null
+        },
+        "fused_vs_perop_kv": {
+          "pass": true,
+          "finite": true,
+          "max_abs": 0.03125,
+          "max_mag": 4.75,
+          "rel_linf": 0.006579,
+          "rel_l2": 0.004406,
+          "ulp_at_max_mag": 0.03125,
+          "max_abs_in_peak_ulps": 1.0,
+          "rejection_reason": null
+        },
+        "fused_vs_perop_pass": true,
+        "padding_isolation_y_max_abs": 0.0,
+        "padding_isolation_kv_max_abs": 0.0,
+        "padding_isolation_untouched_max_abs": 0.0,
+        "padding_isolation_pass": true,
+        "cross_bucket_b1_max_abs": 0.023438,
+        "cross_bucket_b1_parity": {
+          "pass": true,
+          "finite": true,
+          "max_abs": 0.023438,
+          "max_mag": 3.921875,
+          "rel_linf": 0.005976,
+          "rel_l2": 0.004488,
+          "ulp_at_max_mag": 0.015625,
+          "max_abs_in_peak_ulps": 1.5,
+          "rejection_reason": null
+        },
+        "cross_bucket_b1_pass": true
+      },
+      "results": [
+        {
+          "index": 0,
+          "schedule": "jax-per-op-baseline",
+          "outcome": "qualified",
+          "median_ns": 3252230,
+          "step_us": 3252.2,
+          "compile_ms": 2268.4,
+          "unique_kernels": 9,
+          "dispatches_per_step": 49,
+          "weight_gbps": 118.7,
+          "effective_gbps": 118.7,
+          "total_hbm_gbps": 201.2
+        },
+        {
+          "index": 1,
+          "schedule": "jax-fused-step-donated-kv",
+          "outcome": "qualified",
+          "median_ns": 1662170,
+          "step_us": 1662.2,
+          "compile_ms": 1992.0,
+          "unique_kernels": 1,
+          "dispatches_per_step": 1,
+          "weight_gbps": 232.2,
+          "effective_gbps": 232.2,
+          "total_hbm_gbps": 393.7,
+          "speedup_vs_baseline": 1.96
+        }
+      ],
+      "selected_index": 1,
+      "selected_schedule": "jax-fused-step-donated-kv",
+      "padding_waste": {
+        "bucket_columns": 32,
+        "min_routed_active": 9,
+        "worst_case_slot_waste_frac": 0.7188,
+        "worst_case_kv_waste_bytes": 192937984,
+        "worst_case_hbm_waste_frac": 0.2949,
+        "measured_active_cases": [
+          {
+            "active_columns": 9,
+            "slot_waste_frac": 0.7188,
+            "kv_waste_bytes": 192937984,
+            "hbm_waste_frac": 0.2949,
+            "fused_step_us": 1659.9,
+            "us_per_active_token": 184.4
+          },
+          {
+            "active_columns": 32,
+            "slot_waste_frac": 0.0,
+            "kv_waste_bytes": 0,
+            "hbm_waste_frac": 0.0,
+            "fused_step_us": 1662.2,
+            "us_per_active_token": 51.9
+          }
+        ]
+      }
+    }
+  ]
+}
