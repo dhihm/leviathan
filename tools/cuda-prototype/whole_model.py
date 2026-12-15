@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 """Standalone whole-model CUDA decode driver for Leviathan (Qwen2.5-1.5B Q4_0).
 
-Embeds `tools/cuda-prototype/whole_model.cu` verbatim so it runs standalone on
-Colab T4 via `colab exec -f tools/cuda-prototype/whole_model.py`.
+Uses `tools/cuda-prototype/whole_model.cu` verbatim (split out into
+whole_model_cuda.py; fetched from GitHub when running as a single standalone
+file) so it runs on Colab T4 via
+`colab exec -f tools/cuda-prototype/whole_model.py`.
 
 Usage:
   # Offline CPU self-test (GGUF parser, Q4_0 repack, math refs, .cu sync):
   python3 tools/cuda-prototype/whole_model.py --selftest
 
   # End-to-end on Colab T4 (downloads Qwen2.5-1.5B-Instruct Q4_0 GGUF):
+  #   1. qualifies the bounded per-shape kernel candidates (R, U, WPB) for
+  #      q4_matvec and q4_gate_up_swiglu, gating each candidate bitwise
+  #      against the current kernel on the same device buffers,
+  #   2. qualifies the bounded K-step schedules on the selected kernels,
+  #   3. decodes with the selected candidates and writes the manifest.
   python3 tools/cuda-prototype/whole_model.py --decode-tokens 64
 
   # With local GGUF and optional HuggingFace FP16 logits parity gate:
@@ -37,7 +44,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 LLAMA_CPP_BASELINE_TOKS = 137.7
-QUAL_SCHEMA = "lev-qualification-1"
+QUAL_SCHEMA = "lev-qualification-2"
 
 
 def _env_ints(name: str, default: str) -> Tuple[int, ...]:
@@ -50,1941 +57,39 @@ def _env_ints(name: str, default: str) -> Tuple[int, ...]:
 # host cost (ctypes + cudaGraphLaunch + cudaStreamSynchronize).
 K_CANDIDATES = _env_ints("LEV_K_CANDIDATES", "1,2,4,8")
 LEV_MAX_STEPS = 16
+
+# Cycle 2 bounded kernel-candidate set (AUTONOMOUS_LOOP backlog #2).
+# R = rows per warp, U = K-group load unroll (arithmetic order preserved, so
+# candidates are bit-identical to the current kernel), NW = warps per block.
+# R*U is capped at 16 registers-worth of in-flight row loads per thread.
+R_CANDIDATES = _env_ints("LEV_R_CANDIDATES", "2,4,8,16")
+U_CANDIDATES = _env_ints("LEV_U_CANDIDATES", "1,2,4")
+NW_CANDIDATES = _env_ints("LEV_NW_CANDIDATES", "4,8,16")
+MAX_RU = int(os.environ.get("LEV_MAX_RU", "16"))
 DEFAULT_HF_REPO = "Qwen/Qwen2.5-1.5B-Instruct-GGUF"
 DEFAULT_HF_FILE = "qwen2.5-1.5b-instruct-q4_0.gguf"
 # Qwen2.5 BPE tokens for "The capital of France is"
 DEFAULT_PROMPT_TOKENS = [785, 6722, 315, 9625, 374]
 
 # ---------------------------------------------------------------------------
-# Embedded CUDA source (kept byte-for-byte identical to whole_model.cu)
+# CUDA source (kept byte-for-byte identical to whole_model.cu in
+# whole_model_cuda.py, split out so this file stays pushable via the GitHub API)
 # ---------------------------------------------------------------------------
-CUDA_SRC = r"""// Standalone CUDA whole-model decode kernels for Leviathan's CUDA provider slice.
-// Optimized for Qwen2.5-1.5B Q4_0 autoregressive decode on sm_75 (Tesla T4) and newer.
-//
-// ===========================================================================
-// PERFORMANCE PROFILE / LAUNCH-COUNT ESTIMATE (Qwen2.5-1.5B Q4_0, T4, 40 SMs)
-//   28 layers, D=1536 (ng=48), I=8960 (ng=280), H=12/2, head_dim=128, V=151936
-//
-// BASELINE (measured 131.8 tok/s = 7.59 ms/token; llama.cpp 137.7 = 7.26 ms)
-//   Launches per decode token:
-//       1   embed_q4_0
-//     28*16  per layer: rmsnorm, quant_x, Q, K, V, rope+kv, attn, quant_x,
-//             O, rmsnorm, quant_x, gate, up, swiglu, quant_x, down
-//       4   out_norm, quant_x, lm_head, argmax
-//     = 453 launches/token.  At ~4-6 us of CPU launch+gap per kernel that is
-//     ~2.0-2.7 ms/token of pure launch overhead on top of ~5.2 ms of GPU work.
-//   Sync: 1 blocking cudaMemcpy(D2H, 4 B) from a PAGEABLE host buffer per token
-//     -> full device sync + pageable staging on every token.
-//   Grid under-subscription on 40 SMs: K/V = 4 blocks, Q/O/Down = 24 blocks,
-//     so 40-90% of SMs idle during 60% of the weight traffic.
-//   Weight traffic 965 MB/token (fp32 scales = 4 B per 32 weights = 20 B/group).
-//
-// OPTIMIZED (this file)
-//   1. Fusions: 453 -> 228 launches/token (-50%):
-//        rmsnorm + quant_x            -> rmsnorm_quant_f32          (114 -> 57)
-//        Q + K + V                    -> dp4a_qkv                   (84 -> 28)
-//        attn + quant_x               -> attn_decode_gqa_quant      (56 -> 28)
-//        gate + up + swiglu + quant_x -> dp4a_gate_up_swiglu_quant  (112 -> 28)
-//        lm_head + argmax             -> dp4a_lm_head_argmax + argmax_stage2
-//      per layer = 8 kernels: rmsnorm_quant, qkv, rope+kv, attn_quant, Wo,
-//                            rmsnorm_quant, gate_up_swiglu_quant, Wdown
-//      + embed + out_norm_quant + lm_head_argmax + argmax_stage2 = 1 + 28*8 + 3 = 228
-//   2. CUDA Graph: the whole decode step (8 B pinned H2D of {token_id,pos} +
-//      228 kernels + 4 B pinned D2H of next_tok) is captured ONCE into a
-//      cudaGraphExec_t and replayed per token. Cycle 1 extends this to K
-//      decode steps per graph launch (K = steps_per_launch, 1..16): steps
-//      i>0 read their token from the previous step's on-device argmax and
-//      their position from the step-0 position, so the per-token host cost
-//      (ctypes + cudaGraphLaunch + cudaStreamSynchronize) is paid 1/K as
-//      often. The Python driver qualifies K in {1,2,4,8} against a token-
-//      exact K=1 oracle and seals the winner in a qualification manifest.
-//   3. Grid re-shape for small-M matvecs (M <= 2048): R=4 rows/warp with 2
-//      warps/block (8 rows/block) -> 192 blocks (Wo/Wdown) instead of 24,
-//      QKV 256 blocks instead of 24+4+4, saturating all 40 T4 SMs.
-//   4. Native FP16 weight scales (exact for Q4_0 GGUF; the baseline upcast the
-//      fp16 GGUF scales to fp32): 965 -> 868 MB/token (-10% DRAM traffic).
-//      Optional fp32 scale mode (scales_f16=0) is also supported.
-//   5. int4 (128-bit) activation loads in the dp4a inner loop (was 4x int32).
-//   6. Two-stage argmax: 2374 block winners reduced by 1 block instead of one
-//      block scanning all 151,936 logits.
-//   7. Multi-step graph qualification (cycle 1): bounded K candidates, gate
-//      vs K=1 (exact greedy tokens + logits <= 1e-5), measured selection,
-//      manifest `lev-qualification-1`.
-//
-// Numerical contract: every fusion keeps the per-row dp4a accumulation order
-// (lane striding `g += 32`, 32-lane butterfly) and every quantization keeps the
-// exact `lrintf(x/s)` + integer-sum math of the verified baseline, so logits are
-// bit-identical to whole_model.cu@131.8tok/s for all Q4_0 GGUF layers.
-//
-// Expected: ~4.3-5.0 ms/token -> 200-230 tok/s on T4.
-// ===========================================================================
-//
-// Build shared library for ctypes:
-//   nvcc -O3 -arch=sm_75 -shared -Xcompiler -fPIC \
-//       tools/cuda-prototype/whole_model.cu -o /tmp/lev_whole_model.so
-
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-#include <math.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
-#error "whole_model.cu requires compute capability sm_61 or newer (e.g. -arch=sm_75)"
-#endif
-
-static constexpr int LEV_Q4_GROUP_SIZE = 32;
-static constexpr int LEV_QUANT_BLOCK_THREADS = 128;
-static constexpr int LEV_DP4A_R = 8;  // rows per warp (kept from verified baseline)
-
-__device__ __forceinline__ int32_t clamp_i8_sym(int32_t v) {
-    return v < -127 ? -127 : (v > 127 ? 127 : v);
-}
-
-// One 32-weight group dot product: 8x __dp4a + zero-point correction.
-// Accumulation order is identical to the baseline's inline code.
-__device__ __forceinline__ int32_t dp4a_group32(
-    uint4 v,
-    int4 qe,
-    int4 qo,
-    int32_t neg_8sq
-) {
-    int32_t sumi = neg_8sq;
-    sumi = __dp4a((int)(v.x & 0x0F0F0F0Fu), qe.x, sumi);
-    sumi = __dp4a((int)((v.x >> 4) & 0x0F0F0F0Fu), qo.x, sumi);
-    sumi = __dp4a((int)(v.y & 0x0F0F0F0Fu), qe.y, sumi);
-    sumi = __dp4a((int)((v.y >> 4) & 0x0F0F0F0Fu), qo.y, sumi);
-    sumi = __dp4a((int)(v.z & 0x0F0F0F0Fu), qe.z, sumi);
-    sumi = __dp4a((int)((v.z >> 4) & 0x0F0F0F0Fu), qo.z, sumi);
-    sumi = __dp4a((int)(v.w & 0x0F0F0F0Fu), qe.w, sumi);
-    sumi = __dp4a((int)((v.w >> 4) & 0x0F0F0F0Fu), qo.w, sumi);
-    return sumi;
-}
-
-// Scale fetch. `sc` points at the base of this row-group. F16SC selects the
-// fp16 (2 B) or fp32 (4 B) scale layout; both hold exactly the same value for
-// Q4_0-derived tensors, so results are unchanged.
-template<bool F16SC>
-__device__ __forceinline__ float lev_ld_scale(const void* sc, size_t idx) {
-    if (F16SC) {
-        return __half2float(((const __half*)sc)[idx]);
-    }
-    return ((const float*)sc)[idx];
-}
-
-// Warp-parallel symmetric int8 quantization of one group of 32 elements
-// (one element per lane). Bit-exact with the scalar quant_x kernel:
-//   - max is exact and order independent (fmaxf tree),
-//   - the int8 sum is exact integer addition,
-//   - lrintf(val / s) is the identical per-element expression.
-__device__ __forceinline__ void warp_quantize_group32(
-    float val,
-    int lane,
-    int g,
-    int8_t* __restrict__ s_q_warp,
-    int32_t* __restrict__ qxe,
-    int32_t* __restrict__ qxo,
-    float* __restrict__ sx,
-    int32_t* __restrict__ sumq
-) {
-    float mx = fabsf(val);
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-    }
-    float s = mx / 127.0f;
-    if (s == 0.0f) {
-        s = 1.0f;
-    }
-
-    int32_t q = clamp_i8_sym((int32_t)lrintf(val / s));
-    s_q_warp[lane] = (int8_t)q;
-
-    int32_t sum = q;
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    }
-    __syncwarp();
-
-    if (lane < 4) {
-        int w = lane;
-        uint32_t ew = 0;
-        uint32_t ow = 0;
-        #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            int i = w * 8 + b * 2;
-            uint32_t qe = (uint32_t)(uint8_t)s_q_warp[i];
-            uint32_t qo = (uint32_t)(uint8_t)s_q_warp[i + 1];
-            ew |= qe << (b * 8);
-            ow |= qo << (b * 8);
-        }
-        qxe[(size_t)g * 4 + w] = (int32_t)ew;
-        qxo[(size_t)g * 4 + w] = (int32_t)ow;
-    }
-    if (lane == 0) {
-        sx[g] = s;
-        sumq[g] = sum;
-    }
-    // Keep lanes 4..31 from racing into the next loop iteration and overwriting
-    // s_q_warp before lanes 0..3 finish reading it (sm_75+ independent scheduling).
-    __syncwarp();
-}
-
-// ---------------------------------------------------------------------------
-// 1. Standalone quant_x (fallback for head_dim % 32 != 0 and for the legacy path)
-// ---------------------------------------------------------------------------
-
-extern "C" __global__ void quant_x(
-    const float* __restrict__ x,
-    int32_t* __restrict__ qxe,
-    int32_t* __restrict__ qxo,
-    float* __restrict__ sx,
-    int32_t* __restrict__ sumq,
-    int32_t num_groups
-) {
-    int g = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    if (g >= num_groups) {
-        return;
-    }
-
-    const float* xg = x + (size_t)g * LEV_Q4_GROUP_SIZE;
-    float mx = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < LEV_Q4_GROUP_SIZE; ++i) {
-        mx = fmaxf(mx, fabsf(xg[i]));
-    }
-
-    float s = mx / 127.0f;
-    if (s == 0.0f) {
-        s = 1.0f;
-    }
-    sx[g] = s;
-
-    int32_t sum = 0;
-    #pragma unroll
-    for (int w = 0; w < 4; ++w) {
-        uint32_t ew = 0;
-        uint32_t ow = 0;
-        #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            int i = w * 8 + b * 2;
-            int32_t qe = clamp_i8_sym((int32_t)lrintf(xg[i] / s));
-            int32_t qo = clamp_i8_sym((int32_t)lrintf(xg[i + 1] / s));
-            sum += qe + qo;
-            ew |= ((uint32_t)(qe & 0xFF)) << (b * 8);
-            ow |= ((uint32_t)(qo & 0xFF)) << (b * 8);
-        }
-        qxe[(size_t)g * 4 + w] = (int32_t)ew;
-        qxo[(size_t)g * 4 + w] = (int32_t)ow;
-    }
-    sumq[g] = sum;
-}
-
-// ---------------------------------------------------------------------------
-// 2. dp4a Q4 matvec building blocks
-// ---------------------------------------------------------------------------
-
-// Accumulate R rows of W*x into acc[0..R). `pw`/`sc` are pre-offset to row0.
-// FULL=true gives a fully unrolled R-row inner loop (no bounds predicates).
-template<int R, bool F16SC, bool FULL>
-__device__ __forceinline__ void lev_dot_rows(
-    const uint4* __restrict__ pw,
-    const void* __restrict__ sc,
-    int lane,
-    const int4* __restrict__ qxe4,
-    const int4* __restrict__ qxo4,
-    const float* __restrict__ sx,
-    const int32_t* __restrict__ sumq,
-    int32_t num_groups,
-    int valid,
-    float* acc
-) {
-    for (int g = lane; g < num_groups; g += 32) {
-        int4 qe = qxe4[g];
-        int4 qo = qxo4[g];
-        float s = sx[g];
-        int32_t neg_8sq = -(sumq[g] << 3);
-
-        #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            if (FULL || r < valid) {
-                size_t idx = (size_t)r * (size_t)num_groups + (size_t)g;
-                int32_t sumi = dp4a_group32(pw[idx], qe, qo, neg_8sq);
-                acc[r] += (float)sumi * lev_ld_scale<F16SC>(sc, idx) * s;
-            }
-        }
-    }
-}
-
-// y[row0 + r] (+)= bias + dot(W_row, x). Reduction order matches the baseline.
-template<int R, bool FULL>
-__device__ __forceinline__ void lev_store_rows(
-    const float* __restrict__ bias,
-    float* __restrict__ y,
-    int row0,
-    int lane,
-    int valid,
-    int add_to_y,
-    float* acc
-) {
-    #pragma unroll
-    for (int r = 0; r < R; ++r) {
-        if (FULL || r < valid) {
-            float a = acc[r];
-            #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                a += __shfl_down_sync(0xffffffffu, a, o);
-            }
-            if (lane == 0) {
-                if (bias != nullptr) {
-                    a += bias[row0 + r];
-                }
-                if (add_to_y != 0) {
-                    y[row0 + r] += a;
-                } else {
-                    y[row0 + r] = a;
-                }
-            }
-        }
-    }
-}
-
-// Standalone matvec (Wo, Wdown, legacy gate/up/lm_head).
-template<int R, bool F16SC>
-__global__ void dp4a_rows_r8(
-    const uint4* __restrict__ pw,
-    const void* __restrict__ scales,
-    const int32_t* __restrict__ qxe,
-    const int32_t* __restrict__ qxo,
-    const float* __restrict__ sx,
-    const int32_t* __restrict__ sumq,
-    const float* __restrict__ bias,
-    float* __restrict__ y,
-    int32_t m,
-    int32_t num_groups,
-    int32_t add_to_y
-) {
-    int warp = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
-    int lane = (int)(threadIdx.x & 31);
-    int row0 = warp * R;
-    if (row0 >= m) {
-        return;
-    }
-
-    const size_t stride = (size_t)num_groups;
-    const uint4* __restrict__ pw_warp = pw + (size_t)row0 * stride;
-    const void* sc_warp = (const char*)scales + (size_t)row0 * stride * (F16SC ? 2 : 4);
-    const int4* __restrict__ qxe4 = (const int4*)qxe;
-    const int4* __restrict__ qxo4 = (const int4*)qxo;
-
-    float acc[R];
-    #pragma unroll
-    for (int r = 0; r < R; ++r) {
-        acc[r] = 0.0f;
-    }
-
-    if (row0 + R <= m) {
-        lev_dot_rows<R, F16SC, true>(
-            pw_warp, sc_warp, lane, qxe4, qxo4, sx, sumq, num_groups, R, acc
-        );
-        lev_store_rows<R, true>(bias, y, row0, lane, R, add_to_y, acc);
-    } else {
-        int valid = m - row0;
-        lev_dot_rows<R, F16SC, false>(
-            pw_warp, sc_warp, lane, qxe4, qxo4, sx, sumq, num_groups, valid, acc
-        );
-        lev_store_rows<R, false>(bias, y, row0, lane, valid, add_to_y, acc);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 3. Fused Q + K + V projection (one launch instead of three).
-//    Each warp selects its matrix by warp id; the per-row dot product is the
-//    same code path as the standalone matvec, so Q/K/V are bit-identical.
-// ---------------------------------------------------------------------------
-
-template<int R, bool F16SC>
-__global__ void dp4a_qkv(
-    const uint4* __restrict__ wq_pw,
-    const void* __restrict__ wq_sc,
-    const float* __restrict__ bq,
-    const uint4* __restrict__ wk_pw,
-    const void* __restrict__ wk_sc,
-    const float* __restrict__ bk,
-    const uint4* __restrict__ wv_pw,
-    const void* __restrict__ wv_sc,
-    const float* __restrict__ bv,
-    const int32_t* __restrict__ qxe,
-    const int32_t* __restrict__ qxo,
-    const float* __restrict__ sx,
-    const int32_t* __restrict__ sumq,
-    float* __restrict__ q_out,
-    float* __restrict__ k_out,
-    float* __restrict__ v_out,
-    int32_t q_dim,
-    int32_t kv_dim,
-    int32_t q_warps,
-    int32_t kv_warps,
-    int32_t num_groups
-) {
-    int warp = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
-    const uint4* pw = nullptr;
-    const void* sc = nullptr;
-    const float* bias = nullptr;
-    float* y = nullptr;
-    int32_t m_mat = 0;
-    int32_t local_warp = 0;
-
-    if (warp < q_warps) {
-        pw = wq_pw; sc = wq_sc; bias = bq; y = q_out; m_mat = q_dim; local_warp = warp;
-    } else if (warp < q_warps + kv_warps) {
-        pw = wk_pw; sc = wk_sc; bias = bk; y = k_out; m_mat = kv_dim;
-        local_warp = warp - q_warps;
-    } else if (warp < q_warps + 2 * kv_warps) {
-        pw = wv_pw; sc = wv_sc; bias = bv; y = v_out; m_mat = kv_dim;
-        local_warp = warp - q_warps - kv_warps;
-    } else {
-        return;
-    }
-
-    int lane = (int)(threadIdx.x & 31);
-    int row0 = local_warp * R;
-    if (row0 >= m_mat) {
-        return;
-    }
-
-    const size_t stride = (size_t)num_groups;
-    const int4* __restrict__ qxe4 = (const int4*)qxe;
-    const int4* __restrict__ qxo4 = (const int4*)qxo;
-
-    float acc[R];
-    #pragma unroll
-    for (int r = 0; r < R; ++r) {
-        acc[r] = 0.0f;
-    }
-
-    const uint4* __restrict__ pw_warp = pw + (size_t)row0 * stride;
-    const void* sc_warp = (const char*)sc + (size_t)row0 * stride * (F16SC ? 2 : 4);
-
-    if (row0 + R <= m_mat) {
-        lev_dot_rows<R, F16SC, true>(
-            pw_warp, sc_warp, lane, qxe4, qxo4, sx, sumq, num_groups, R, acc
-        );
-        lev_store_rows<R, true>(bias, y, row0, lane, R, 0, acc);
-    } else {
-        int valid = m_mat - row0;
-        lev_dot_rows<R, F16SC, false>(
-            pw_warp, sc_warp, lane, qxe4, qxo4, sx, sumq, num_groups, valid, acc
-        );
-        lev_store_rows<R, false>(bias, y, row0, lane, valid, 0, acc);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 4. Fused Gate + Up + SwiGLU + quantization (4 kernels -> 1, no gate/up temps).
-//    Block b computes the 32 output elements of quant group b. Row dot products
-//    use the same lane striding as the standalone matvec -> bit-identical.
-// ---------------------------------------------------------------------------
-
-template<bool F16SC>
-__global__ void dp4a_gate_up_swiglu_quant(
-    const uint4* __restrict__ wgate_pw,
-    const void* __restrict__ wgate_sc,
-    const uint4* __restrict__ wup_pw,
-    const void* __restrict__ wup_sc,
-    const int32_t* __restrict__ qxe_in,
-    const int32_t* __restrict__ qxo_in,
-    const float* __restrict__ sx_in,
-    const int32_t* __restrict__ sumq_in,
-    int32_t* __restrict__ qxe_out,
-    int32_t* __restrict__ qxo_out,
-    float* __restrict__ sx_out,
-    int32_t* __restrict__ sumq_out,
-    int32_t num_groups_in
-) {
-    __shared__ float s_act[32];
-    __shared__ int8_t s_q[32];
-
-    int g_out = (int)blockIdx.x;
-    int tid = (int)threadIdx.x;   // 256 threads = 8 warps
-    int wid = tid >> 5;
-    int lane = tid & 31;
-
-    int row0 = g_out * 32 + wid * 4;   // each warp owns 4 rows
-    const size_t stride = (size_t)num_groups_in;
-    const int4* __restrict__ qxe4 = (const int4*)qxe_in;
-    const int4* __restrict__ qxo4 = (const int4*)qxo_in;
-
-    const uint4* __restrict__ wg_pw = wgate_pw + (size_t)row0 * stride;
-    const void* wg_sc = (const char*)wgate_sc + (size_t)row0 * stride * (F16SC ? 2 : 4);
-    const uint4* __restrict__ wu_pw = wup_pw + (size_t)row0 * stride;
-    const void* wu_sc = (const char*)wup_sc + (size_t)row0 * stride * (F16SC ? 2 : 4);
-
-    float acc_g[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float acc_u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-    for (int g = lane; g < num_groups_in; g += 32) {
-        int4 qe = qxe4[g];
-        int4 qo = qxo4[g];
-        float s = sx_in[g];
-        int32_t neg_8sq = -(sumq_in[g] << 3);
-
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            size_t idx = (size_t)r * stride + (size_t)g;
-            acc_g[r] += (float)dp4a_group32(wg_pw[idx], qe, qo, neg_8sq)
-                      * lev_ld_scale<F16SC>(wg_sc, idx) * s;
-            acc_u[r] += (float)dp4a_group32(wu_pw[idx], qe, qo, neg_8sq)
-                      * lev_ld_scale<F16SC>(wu_sc, idx) * s;
-        }
-    }
-
-    #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        float gv = acc_g[r];
-        float uv = acc_u[r];
-        #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            gv += __shfl_down_sync(0xffffffffu, gv, o);
-            uv += __shfl_down_sync(0xffffffffu, uv, o);
-        }
-        if (lane == 0) {
-            s_act[wid * 4 + r] = (gv / (1.0f + expf(-gv))) * uv;
-        }
-    }
-    __syncthreads();
-
-    if (wid == 0) {
-        warp_quantize_group32(
-            s_act[lane], lane, g_out, s_q, qxe_out, qxo_out, sx_out, sumq_out
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 5. Fused LM head + block-local argmax.
-//    Writes logits[] (for read_logits) and one (max, argmax) pair per block.
-//    Block b covers rows [64b, 64b+64) -> 2374 pairs instead of 151,936.
-// ---------------------------------------------------------------------------
-
-template<int R, bool F16SC>
-__global__ void dp4a_lm_head_argmax(
-    const uint4* __restrict__ pw,
-    const void* __restrict__ scales,
-    const int32_t* __restrict__ qxe,
-    const int32_t* __restrict__ qxo,
-    const float* __restrict__ sx,
-    const int32_t* __restrict__ sumq,
-    float* __restrict__ logits,
-    float* __restrict__ block_max_vals,
-    int32_t* __restrict__ block_max_idxs,
-    int32_t m,
-    int32_t num_groups
-) {
-    __shared__ float s_vals[8];
-    __shared__ int32_t s_idxs[8];
-
-    int tid = (int)threadIdx.x;   // 256 threads = 8 warps
-    int wid = tid >> 5;
-    int lane = tid & 31;
-    int warp = (int)((blockIdx.x * blockDim.x + tid) >> 5);
-    int row0 = warp * R;
-
-    float best_v = -1e38f;
-    int32_t best_i = 0;
-
-    if (row0 < m) {
-        const size_t stride = (size_t)num_groups;
-        const int4* __restrict__ qxe4 = (const int4*)qxe;
-        const int4* __restrict__ qxo4 = (const int4*)qxo;
-
-        float acc[R];
-        #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            acc[r] = 0.0f;
-        }
-
-        const uint4* __restrict__ pw_warp = pw + (size_t)row0 * stride;
-        const void* sc_warp = (const char*)scales + (size_t)row0 * stride * (F16SC ? 2 : 4);
-        int valid = m - row0;
-        if (valid > R) {
-            valid = R;
-        }
-
-        if (valid == R) {
-            lev_dot_rows<R, F16SC, true>(
-                pw_warp, sc_warp, lane, qxe4, qxo4, sx, sumq, num_groups, R, acc
-            );
-        } else {
-            lev_dot_rows<R, F16SC, false>(
-                pw_warp, sc_warp, lane, qxe4, qxo4, sx, sumq, num_groups, valid, acc
-            );
-        }
-
-        for (int r = 0; r < valid; ++r) {
-            float a = acc[r];
-            #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                a += __shfl_down_sync(0xffffffffu, a, o);
-            }
-            if (lane == 0) {
-                int32_t row = row0 + r;
-                logits[row] = a;
-                if (a > best_v || (a == best_v && row < best_i)) {
-                    best_v = a;
-                    best_i = row;
-                }
-            }
-        }
-    }
-
-    if (lane == 0) {
-        s_vals[wid] = best_v;
-        s_idxs[wid] = best_i;
-    }
-    __syncthreads();
-
-    if (wid == 0) {
-        float v = (lane < 8) ? s_vals[lane] : -1e38f;
-        int32_t idx = (lane < 8) ? s_idxs[lane] : 0;
-        #pragma unroll
-        for (int o = 4; o > 0; o >>= 1) {
-            float ov = __shfl_down_sync(0xffffffffu, v, o);
-            int32_t oi = __shfl_down_sync(0xffffffffu, idx, o);
-            if (ov > v || (ov == v && oi < idx)) {
-                v = ov;
-                idx = oi;
-            }
-        }
-        if (lane == 0) {
-            block_max_vals[blockIdx.x] = v;
-            block_max_idxs[blockIdx.x] = idx;
-        }
-    }
-}
-
-// Stage-2 argmax over the per-block winners (2374 pairs vs 151,936 logits).
-extern "C" __global__ void argmax_stage2(
-    const float* __restrict__ vals,
-    const int32_t* __restrict__ idxs,
-    int32_t* __restrict__ out_idx,
-    int32_t n
-) {
-    __shared__ float warp_vals[8];
-    __shared__ int32_t warp_idxs[8];
-
-    int tid = (int)threadIdx.x;
-    int lane = tid & 31;
-    int wid = tid >> 5;
-
-    float best_v = -1e38f;
-    int32_t best_i = 0;
-    for (int i = tid; i < n; i += (int)blockDim.x) {
-        float v = vals[i];
-        int32_t id = idxs[i];
-        if (v > best_v || (v == best_v && id < best_i)) {
-            best_v = v;
-            best_i = id;
-        }
-    }
-
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        float ov = __shfl_down_sync(0xffffffffu, best_v, o);
-        int32_t oi = __shfl_down_sync(0xffffffffu, best_i, o);
-        if (ov > best_v || (ov == best_v && oi < best_i)) {
-            best_v = ov;
-            best_i = oi;
-        }
-    }
-    if (lane == 0) {
-        warp_vals[wid] = best_v;
-        warp_idxs[wid] = best_i;
-    }
-    __syncthreads();
-
-    if (wid == 0) {
-        float v = (lane < 8) ? warp_vals[lane] : -1e38f;
-        int32_t idx = (lane < 8) ? warp_idxs[lane] : 0;
-        #pragma unroll
-        for (int o = 4; o > 0; o >>= 1) {
-            float ov = __shfl_down_sync(0xffffffffu, v, o);
-            int32_t oi = __shfl_down_sync(0xffffffffu, idx, o);
-            if (ov > v || (ov == v && oi < idx)) {
-                v = ov;
-                idx = oi;
-            }
-        }
-        if (lane == 0) {
-            out_idx[0] = idx;
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 6. Utility / fused elementwise & attention kernels
-// ---------------------------------------------------------------------------
-
-extern "C" __global__ void set_step_params(
-    int32_t* __restrict__ step_params,
-    int32_t token_id,
-    int32_t pos
-) {
-    step_params[0] = token_id;
-    step_params[1] = pos;
-}
-
-extern "C" __global__ void init_rope_inv_freq(
-    float* __restrict__ inv_freq,
-    int32_t half_dim,
-    int32_t head_dim,
-    float rope_theta
-) {
-    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    if (i < half_dim) {
-        inv_freq[i] = 1.0f / powf(rope_theta, (2.0f * (float)i) / (float)head_dim);
-    }
-}
-
-// Token embedding lookup from cuda-q4-g32-u4off8-v1. token_id is read from
-// d_step_params[0] so a captured CUDA Graph stays valid for every token.
-template<bool F16SC>
-__global__ void embed_q4_0(
-    const uint8_t* __restrict__ pw,
-    const void* __restrict__ scales,
-    float* __restrict__ out,
-    const int32_t* __restrict__ step_params,
-    int32_t token_id_fallback,
-    int32_t hidden_size
-) {
-    int pair = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    int num_pairs = hidden_size >> 1;
-    if (pair >= num_pairs) {
-        return;
-    }
-    int32_t token_id = (step_params != nullptr) ? step_params[0] : token_id_fallback;
-    int num_groups = hidden_size >> 5;
-    int col_even = pair << 1;
-    int g = col_even >> 5;
-    uint8_t byte_val = pw[(size_t)token_id * (size_t)num_pairs + (size_t)pair];
-    float sc = lev_ld_scale<F16SC>(scales, (size_t)token_id * (size_t)num_groups + (size_t)g);
-    int qe = (int)(byte_val & 0x0Fu) - 8;
-    int qo = (int)(byte_val >> 4) - 8;
-    out[col_even] = (float)qe * sc;
-    out[col_even + 1] = (float)qo * sc;
-}
-
-// Fused RMSNorm + warp-parallel int8 quantization (single 256-thread block).
-// Removes the xn[] global round-trip and one quant_x launch per norm.
-extern "C" __global__ void rmsnorm_quant_f32(
-    const float* __restrict__ x,
-    const float* __restrict__ weight,
-    int32_t* __restrict__ qxe,
-    int32_t* __restrict__ qxo,
-    float* __restrict__ sx,
-    int32_t* __restrict__ sumq,
-    int32_t n,
-    float eps
-) {
-    __shared__ float warp_sums[8];
-    __shared__ int8_t s_q[8][32];
-
-    int tid = (int)threadIdx.x;
-    int lane = tid & 31;
-    int wid = tid >> 5;
-
-    float sum_sq = 0.0f;
-    for (int i = tid; i < n; i += 256) {
-        float v = x[i];
-        sum_sq += v * v;
-    }
-
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        sum_sq += __shfl_down_sync(0xffffffffu, sum_sq, o);
-    }
-    if (lane == 0) {
-        warp_sums[wid] = sum_sq;
-    }
-    __syncthreads();
-
-    if (wid == 0) {
-        float v = (lane < 8) ? warp_sums[lane] : 0.0f;
-        #pragma unroll
-        for (int o = 4; o > 0; o >>= 1) {
-            v += __shfl_down_sync(0xffffffffu, v, o);
-        }
-        if (lane == 0) {
-            warp_sums[0] = rsqrtf(v / (float)n + eps);
-        }
-    }
-    __syncthreads();
-
-    float inv_rms = warp_sums[0];
-    int num_groups = n >> 5;
-    for (int g = wid; g < num_groups; g += 8) {
-        int i = g * 32 + lane;
-        float val = x[i] * inv_rms * weight[i];
-        warp_quantize_group32(val, lane, g, s_q[wid], qxe, qxo, sx, sumq);
-    }
-}
-
-// NeoX half-split RoPE on Q & K + FP16 KV-cache append.
-// inv_freq[] is precomputed once; pos is read from d_step_params[1].
-extern "C" __global__ void rope_and_kv_store(
-    float* __restrict__ q,
-    const float* __restrict__ k,
-    const float* __restrict__ v,
-    __half* __restrict__ k_cache_layer,
-    __half* __restrict__ v_cache_layer,
-    const float* __restrict__ inv_freq,
-    const int32_t* __restrict__ step_params,
-    int32_t pos_fallback,
-    int32_t n_heads,
-    int32_t n_kv_heads,
-    int32_t head_dim,
-    float rope_theta
-) {
-    int half_dim = head_dim >> 1;
-    int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    int total_q_pairs = n_heads * half_dim;
-    int total_kv_pairs = n_kv_heads * half_dim;
-    if (idx >= total_q_pairs) {
-        return;
-    }
-
-    int32_t pos = (step_params != nullptr) ? step_params[1] : pos_fallback;
-    int h = idx / half_dim;
-    int i = idx - h * half_dim;
-    float freq = (inv_freq != nullptr)
-        ? inv_freq[i]
-        : (1.0f / powf(rope_theta, (2.0f * (float)i) / (float)head_dim));
-    float angle = (float)pos * freq;
-    float c = cosf(angle);
-    float s = sinf(angle);
-
-    int base = h * head_dim;
-    float x0 = q[base + i];
-    float x1 = q[base + i + half_dim];
-    q[base + i] = x0 * c - x1 * s;
-    q[base + i + half_dim] = x0 * s + x1 * c;
-
-    if (idx < total_kv_pairs) {
-        float k0 = k[base + i];
-        float k1 = k[base + i + half_dim];
-        float rk0 = k0 * c - k1 * s;
-        float rk1 = k0 * s + k1 * c;
-
-        size_t kv_stride = (size_t)n_kv_heads * (size_t)head_dim;
-        size_t dst = (size_t)pos * kv_stride + (size_t)base;
-        k_cache_layer[dst + i] = __float2half(rk0);
-        k_cache_layer[dst + i + half_dim] = __float2half(rk1);
-        v_cache_layer[dst + i] = __float2half(v[base + i]);
-        v_cache_layer[dst + i + half_dim] = __float2half(v[base + i + half_dim]);
-    }
-}
-
-// Fused GQA single-token decode attention + warp-parallel int8 quantization.
-// One block per Q head (blockDim.x = head_dim). With head_dim % 32 == 0 each
-// warp holds exactly one 32-element output group and quantizes in-register.
-extern "C" __global__ void attn_decode_gqa_quant(
-    const float* __restrict__ q,
-    const __half* __restrict__ k_cache_layer,
-    const __half* __restrict__ v_cache_layer,
-    float* __restrict__ out_fallback,
-    int32_t* __restrict__ qxe,
-    int32_t* __restrict__ qxo,
-    float* __restrict__ sx,
-    int32_t* __restrict__ sumq,
-    const int32_t* __restrict__ step_params,
-    int32_t seq_len_fallback,
-    int32_t n_heads,
-    int32_t n_kv_heads,
-    int32_t head_dim,
-    int32_t fuse_quant
-) {
-    int qh = (int)blockIdx.x;
-    if (qh >= n_heads) {
-        return;
-    }
-    int d = (int)threadIdx.x;
-    int lane = d & 31;
-    int wid = d >> 5;
-    int num_warps = (int)blockDim.x >> 5;
-
-    __shared__ float warp_sums[8];
-    __shared__ float s_score;
-    __shared__ int8_t s_q[8][32];
-
-    int32_t seq_len = (step_params != nullptr) ? (step_params[1] + 1) : seq_len_fallback;
-    int gqa_ratio = n_heads / n_kv_heads;
-    int kvh = qh / gqa_ratio;
-    float q_val = q[qh * head_dim + d];
-    float inv_sqrt_hd = rsqrtf((float)head_dim);
-
-    size_t kv_token_stride = (size_t)n_kv_heads * (size_t)head_dim;
-    size_t kv_head_off = (size_t)kvh * (size_t)head_dim + (size_t)d;
-
-    float m = -1e30f;
-    float l = 0.0f;
-    float acc = 0.0f;
-
-    for (int t = 0; t < seq_len; ++t) {
-        size_t off = (size_t)t * kv_token_stride + kv_head_off;
-        float prod = q_val * __half2float(k_cache_layer[off]);
-
-        #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            prod += __shfl_down_sync(0xffffffffu, prod, o);
-        }
-        if (lane == 0) {
-            warp_sums[wid] = prod;
-        }
-        __syncthreads();
-
-        if (wid == 0) {
-            float v = (lane < num_warps) ? warp_sums[lane] : 0.0f;
-            #pragma unroll
-            for (int o = 4; o > 0; o >>= 1) {
-                v += __shfl_down_sync(0xffffffffu, v, o);
-            }
-            if (lane == 0) {
-                s_score = v * inv_sqrt_hd;
-            }
-        }
-        __syncthreads();
-
-        float score = s_score;
-        float new_m = fmaxf(m, score);
-        float exp_old = expf(m - new_m);
-        float exp_cur = expf(score - new_m);
-        l = l * exp_old + exp_cur;
-        acc = acc * exp_old + exp_cur * __half2float(v_cache_layer[off]);
-        m = new_m;
-    }
-
-    float out_val = acc / l;
-    if (fuse_quant != 0) {
-        int g = ((qh * head_dim) >> 5) + wid;
-        warp_quantize_group32(out_val, lane, g, s_q[wid], qxe, qxo, sx, sumq);
-    } else {
-        out_fallback[qh * head_dim + d] = out_val;
-    }
-}
-
-// SwiGLU + warp-parallel quant (legacy non-fused path).
-extern "C" __global__ void swiglu_quant_f32(
-    const float* __restrict__ gate,
-    const float* __restrict__ up,
-    int32_t* __restrict__ qxe,
-    int32_t* __restrict__ qxo,
-    float* __restrict__ sx,
-    int32_t* __restrict__ sumq,
-    int32_t num_groups
-) {
-    __shared__ int8_t s_q[8][32];
-    int tid = (int)threadIdx.x;
-    int wid = tid >> 5;
-    int lane = tid & 31;
-    int g = (int)blockIdx.x * 8 + wid;
-    if (g >= num_groups) {
-        return;
-    }
-    int i = g * 32 + lane;
-    float gv = gate[i];
-    float uv = up[i];
-    float val = (gv / (1.0f + expf(-gv))) * uv;
-    warp_quantize_group32(val, lane, g, s_q[wid], qxe, qxo, sx, sumq);
-}
-
-// Standalone single-block argmax (legacy path).
-extern "C" __global__ void argmax_f32(
-    const float* __restrict__ x,
-    int32_t* __restrict__ out_idx,
-    int32_t n
-) {
-    __shared__ float warp_vals[8];
-    __shared__ int32_t warp_idxs[8];
-
-    int tid = (int)threadIdx.x;
-    int lane = tid & 31;
-    int wid = tid >> 5;
-
-    float best_v = -1e38f;
-    int32_t best_i = 0;
-    for (int i = tid; i < n; i += (int)blockDim.x) {
-        float v = x[i];
-        if (v > best_v || (v == best_v && i < best_i)) {
-            best_v = v;
-            best_i = i;
-        }
-    }
-
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        float ov = __shfl_down_sync(0xffffffffu, best_v, o);
-        int32_t oi = __shfl_down_sync(0xffffffffu, best_i, o);
-        if (ov > best_v || (ov == best_v && oi < best_i)) {
-            best_v = ov;
-            best_i = oi;
-        }
-    }
-    if (lane == 0) {
-        warp_vals[wid] = best_v;
-        warp_idxs[wid] = best_i;
-    }
-    __syncthreads();
-
-    if (wid == 0) {
-        float v = (lane < 8) ? warp_vals[lane] : -1e38f;
-        int32_t idx = (lane < 8) ? warp_idxs[lane] : 0;
-        #pragma unroll
-        for (int o = 4; o > 0; o >>= 1) {
-            float ov = __shfl_down_sync(0xffffffffu, v, o);
-            int32_t oi = __shfl_down_sync(0xffffffffu, idx, o);
-            if (ov > v || (ov == v && oi < idx)) {
-                v = ov;
-                idx = oi;
-            }
-        }
-        if (lane == 0) {
-            out_idx[0] = idx;
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 7. C-callable descriptor, launch helpers and CUDA-Graph decode session
-// ---------------------------------------------------------------------------
-
-// Plain C-layout structs (declared at C++ scope so template launch helpers below are valid).
-
-struct LevLayerWeights {
-    const float* attn_norm;
-    const void* wq_pw;
-    const void* wq_sc;   // fp16 scales if LevModelDesc.scales_f16 != 0, else fp32
-    const float* bq;
-    const void* wk_pw;
-    const void* wk_sc;
-    const float* bk;
-    const void* wv_pw;
-    const void* wv_sc;
-    const float* bv;
-    const void* wo_pw;
-    const void* wo_sc;
-    const float* ffn_norm;
-    const void* wgate_pw;
-    const void* wgate_sc;
-    const void* wup_pw;
-    const void* wup_sc;
-    const void* wdown_pw;
-    const void* wdown_sc;
-};
-
-struct LevModelDesc {
-    int32_t n_layers;
-    int32_t hidden_size;
-    int32_t intermediate_size;
-    int32_t n_heads;
-    int32_t n_kv_heads;
-    int32_t head_dim;
-    int32_t vocab_size;
-    int32_t max_seq;
-    float rms_eps;
-    float rope_theta;
-    int32_t scales_f16;   // 1: all *_sc pointers are fp16, 0: fp32
-
-    const void* tok_emb_pw;
-    const void* tok_emb_sc;
-    const float* out_norm;
-    const void* lm_head_pw;
-    const void* lm_head_sc;
-    const LevLayerWeights* layers;
-
-    // Device scratch buffers
-    float* x;           // [hidden_size]
-    float* xn;          // [hidden_size] (legacy scratch, unused by the fused path)
-    float* q;           // [n_heads * head_dim]
-    float* k;           // [n_kv_heads * head_dim]
-    float* v;           // [n_kv_heads * head_dim]
-    float* attn_out;    // [n_heads * head_dim]
-    float* gate;        // [intermediate_size] (legacy path only)
-    float* up;          // [intermediate_size] (legacy path only)
-    float* logits;      // [vocab_size]
-    int32_t* next_tok;  // [1]
-
-    // Quantization scratch sized for max(hidden_size, intermediate_size) / 32
-    int32_t* qxe;
-    int32_t* qxo;
-    float* sx;
-    int32_t* sumq;
-
-    // FP16 KV cache: [n_layers, max_seq, n_kv_heads, head_dim]
-    void* k_cache;
-    void* v_cache;
-};
-
-static inline void launch_quant_x(
-    const float* x,
-    int32_t* qxe,
-    int32_t* qxo,
-    float* sx,
-    int32_t* sumq,
-    int32_t k,
-    cudaStream_t stream
-) {
-    int32_t ng = k / LEV_Q4_GROUP_SIZE;
-    int32_t blocks = (ng + LEV_QUANT_BLOCK_THREADS - 1) / LEV_QUANT_BLOCK_THREADS;
-    quant_x<<<blocks, LEV_QUANT_BLOCK_THREADS, 0, stream>>>(x, qxe, qxo, sx, sumq, ng);
-}
-
-// For small-M projections (M <= 2048, e.g. Wo/Wdown at 1536), R=4 rows/warp
-// with 2 warps/block yields 192 blocks across all 40 T4 SMs (identical per-row
-// accumulation order to R=8). For large-M (M > 2048), R=8 with 8 warps/block.
-template<int R, int WPB, bool F16SC>
-static inline void launch_dp4a_t(
-    const void* pw,
-    const void* sc,
-    const int32_t* qxe,
-    const int32_t* qxo,
-    const float* sx,
-    const int32_t* sumq,
-    const float* bias,
-    float* y,
-    int32_t m,
-    int32_t ng,
-    int32_t add_to_y,
-    cudaStream_t stream
-) {
-    int32_t warps = (m + R - 1) / R;
-    int32_t blocks = (warps + WPB - 1) / WPB;
-    dp4a_rows_r8<R, F16SC><<<blocks, WPB * 32, 0, stream>>>(
-        (const uint4*)pw, sc, qxe, qxo, sx, sumq, bias, y, m, ng, add_to_y
-    );
-}
-
-static inline void launch_dp4a(
-    const void* pw,
-    const void* sc,
-    const int32_t* qxe,
-    const int32_t* qxo,
-    const float* sx,
-    const int32_t* sumq,
-    const float* bias,
-    float* y,
-    int32_t m,
-    int32_t k,
-    int32_t add_to_y,
-    int32_t scales_f16,
-    cudaStream_t stream
-) {
-    int32_t ng = k / LEV_Q4_GROUP_SIZE;
-    if (m <= 2048) {
-        if (scales_f16) {
-            launch_dp4a_t<4, 2, true>(pw, sc, qxe, qxo, sx, sumq, bias, y, m, ng, add_to_y, stream);
-        } else {
-            launch_dp4a_t<4, 2, false>(pw, sc, qxe, qxo, sx, sumq, bias, y, m, ng, add_to_y, stream);
-        }
-    } else {
-        if (scales_f16) {
-            launch_dp4a_t<LEV_DP4A_R, 8, true>(pw, sc, qxe, qxo, sx, sumq, bias, y, m, ng, add_to_y, stream);
-        } else {
-            launch_dp4a_t<LEV_DP4A_R, 8, false>(pw, sc, qxe, qxo, sx, sumq, bias, y, m, ng, add_to_y, stream);
-        }
-    }
-}
-
-// Fused Q/K/V. R=4 with 2 warps/block -> 256 blocks for 2048 QKV rows on T4.
-template<bool F16SC>
-static inline void launch_dp4a_qkv_t(
-    const LevLayerWeights& lw,
-    const int32_t* qxe,
-    const int32_t* qxo,
-    const float* sx,
-    const int32_t* sumq,
-    float* q_out,
-    float* k_out,
-    float* v_out,
-    int32_t q_dim,
-    int32_t kv_dim,
-    int32_t k,
-    cudaStream_t stream
-) {
-    constexpr int R = 4;
-    constexpr int WPB = 2;
-    int32_t ng = k / LEV_Q4_GROUP_SIZE;
-    int32_t q_warps = (q_dim + R - 1) / R;
-    int32_t kv_warps = (kv_dim + R - 1) / R;
-    int32_t blocks = (q_warps + 2 * kv_warps + WPB - 1) / WPB;
-    dp4a_qkv<R, F16SC><<<blocks, WPB * 32, 0, stream>>>(
-        (const uint4*)lw.wq_pw, lw.wq_sc, lw.bq,
-        (const uint4*)lw.wk_pw, lw.wk_sc, lw.bk,
-        (const uint4*)lw.wv_pw, lw.wv_sc, lw.bv,
-        qxe, qxo, sx, sumq,
-        q_out, k_out, v_out,
-        q_dim, kv_dim, q_warps, kv_warps, ng
-    );
-}
-
-static inline void launch_dp4a_qkv(
-    const LevLayerWeights& lw,
-    const int32_t* qxe,
-    const int32_t* qxo,
-    const float* sx,
-    const int32_t* sumq,
-    float* q_out,
-    float* k_out,
-    float* v_out,
-    int32_t q_dim,
-    int32_t kv_dim,
-    int32_t k,
-    int32_t scales_f16,
-    cudaStream_t stream
-) {
-    if (scales_f16) {
-        launch_dp4a_qkv_t<true>(lw, qxe, qxo, sx, sumq, q_out, k_out, v_out, q_dim, kv_dim, k, stream);
-    } else {
-        launch_dp4a_qkv_t<false>(lw, qxe, qxo, sx, sumq, q_out, k_out, v_out, q_dim, kv_dim, k, stream);
-    }
-}
-
-static inline void launch_gate_up_swiglu_quant(
-    const LevLayerWeights& lw,
-    const int32_t* qxe_in,
-    const int32_t* qxo_in,
-    const float* sx_in,
-    const int32_t* sumq_in,
-    int32_t* qxe_out,
-    int32_t* qxo_out,
-    float* sx_out,
-    int32_t* sumq_out,
-    int32_t intermediate_size,
-    int32_t hidden_size,
-    int32_t scales_f16,
-    cudaStream_t stream
-) {
-    int32_t ng_i = intermediate_size / LEV_Q4_GROUP_SIZE;
-    int32_t ng_d = hidden_size / LEV_Q4_GROUP_SIZE;
-    if (scales_f16) {
-        dp4a_gate_up_swiglu_quant<true><<<ng_i, 256, 0, stream>>>(
-            (const uint4*)lw.wgate_pw, lw.wgate_sc,
-            (const uint4*)lw.wup_pw, lw.wup_sc,
-            qxe_in, qxo_in, sx_in, sumq_in,
-            qxe_out, qxo_out, sx_out, sumq_out, ng_d
-        );
-    } else {
-        dp4a_gate_up_swiglu_quant<false><<<ng_i, 256, 0, stream>>>(
-            (const uint4*)lw.wgate_pw, lw.wgate_sc,
-            (const uint4*)lw.wup_pw, lw.wup_sc,
-            qxe_in, qxo_in, sx_in, sumq_in,
-            qxe_out, qxo_out, sx_out, sumq_out, ng_d
-        );
-    }
-}
-
-// LM head + 2-stage argmax. R=8, 8 warps/block -> 64 rows/block -> 2374 blocks.
-template<bool F16SC>
-static inline void launch_lm_head_argmax_t(
-    const void* pw,
-    const void* sc,
-    const int32_t* qxe,
-    const int32_t* qxo,
-    const float* sx,
-    const int32_t* sumq,
-    float* logits,
-    float* block_max_vals,
-    int32_t* block_max_idxs,
-    int32_t* next_tok,
-    int32_t vocab_size,
-    int32_t hidden_size,
-    cudaStream_t stream
-) {
-    constexpr int R = LEV_DP4A_R;
-    int32_t ng = hidden_size / LEV_Q4_GROUP_SIZE;
-    int32_t blocks = (vocab_size + 8 * R - 1) / (8 * R);
-    dp4a_lm_head_argmax<R, F16SC><<<blocks, 256, 0, stream>>>(
-        (const uint4*)pw, sc, qxe, qxo, sx, sumq,
-        logits, block_max_vals, block_max_idxs, vocab_size, ng
-    );
-    argmax_stage2<<<1, 256, 0, stream>>>(block_max_vals, block_max_idxs, next_tok, blocks);
-}
-
-static inline void launch_lm_head_argmax(
-    const void* pw,
-    const void* sc,
-    const int32_t* qxe,
-    const int32_t* qxo,
-    const float* sx,
-    const int32_t* sumq,
-    float* logits,
-    float* block_max_vals,
-    int32_t* block_max_idxs,
-    int32_t* next_tok,
-    int32_t vocab_size,
-    int32_t hidden_size,
-    int32_t scales_f16,
-    cudaStream_t stream
-) {
-    if (scales_f16) {
-        launch_lm_head_argmax_t<true>(pw, sc, qxe, qxo, sx, sumq, logits, block_max_vals,
-                                      block_max_idxs, next_tok, vocab_size, hidden_size, stream);
-    } else {
-        launch_lm_head_argmax_t<false>(pw, sc, qxe, qxo, sx, sumq, logits, block_max_vals,
-                                       block_max_idxs, next_tok, vocab_size, hidden_size, stream);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 8. Stateful CUDA-Graph decode session (primary fast path)
-// ---------------------------------------------------------------------------
-
-// Fill step i>0 token/pos from the previous step on-device argmax.
-// Step 0 token/pos come from the launch-time pinned H2D copy.
-__global__ void advance_step_params(
-    int32_t* __restrict__ step_params,
-    const int32_t* __restrict__ base_pos,
-    const int32_t* __restrict__ prev_tok,
-    int32_t step
-) {
-    step_params[0] = prev_tok[0];
-    step_params[1] = base_pos[0] + step;
-}
-
-extern "C" {
-
-// A session can capture K decode steps into one CUDA Graph (K = steps_per_launch).
-// The graph is launched once per K tokens, so the per-token host cost
-// (ctypes call + cudaGraphLaunch + cudaStreamSynchronize) is paid K times less
-// often. Step i>0 reads its token from the previous step's on-device argmax and
-// its position from the step-0 position written by the launch-time H2D copy.
-static constexpr int LEV_MAX_STEPS = 16;
-
-struct LevDecodeSession {
-    LevModelDesc desc;
-    LevLayerWeights* layers_copy;
-
-    cudaStream_t stream;
-    int32_t steps_per_launch; // K in [1, LEV_MAX_STEPS]
-    int32_t* d_step_params;   // device [LEV_MAX_STEPS * 2]: {token_id, pos} per step
-    int32_t* h_step_params;   // pinned host [LEV_MAX_STEPS * 2]
-    int32_t* d_next_toks;     // device [LEV_MAX_STEPS]: per-step greedy argmax
-    int32_t* h_next_toks;     // pinned host [LEV_MAX_STEPS]
-    float* d_inv_freq;        // device [head_dim / 2]
-    float* d_argmax_vals;     // device [lm_blocks]
-    int32_t* d_argmax_idxs;   // device [lm_blocks]
-    int32_t lm_blocks;
-
-    // Second activation-quant buffer: gate/up/swiglu writes it, Wdown reads it,
-    // so it never aliases the buffer the current layer's input came from.
-    int32_t* qxe2;
-    int32_t* qxo2;
-    float* sx2;
-    int32_t* sumq2;
-
-    cudaGraphExec_t graph_logits;
-    int32_t graph_enabled;
-    int32_t graph_captured;
-};
-
-// Enqueue one full decode step on s->stream. All pointers are baked into the
-// captured graph; only d_step_params contents change between launches.
-// step_idx selects which {token, pos} pair and which next_tok slot this step
-// uses inside a multi-step capture (0 for single-step launches).
-static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits, int32_t step_idx) {
-    const LevModelDesc* m = &s->desc;
-    cudaStream_t stream = s->stream;
-    int32_t* step_params = s->d_step_params + (size_t)step_idx * 2;
-    int32_t* next_tok = s->d_next_toks + step_idx;
-    const int32_t D = m->hidden_size;
-    const int32_t I = m->intermediate_size;
-    const int32_t q_dim = m->n_heads * m->head_dim;
-    const int32_t kv_dim = m->n_kv_heads * m->head_dim;
-    const size_t kv_layer_elems = (size_t)m->max_seq * (size_t)kv_dim;
-    const int32_t fuse_attn_quant = ((m->head_dim & 31) == 0) ? 1 : 0;
-    const int32_t f16 = m->scales_f16;
-
-    // 1. Token embedding -> x
-    {
-        int32_t pairs = D >> 1;
-        int32_t blocks = (pairs + 255) / 256;
-        if (f16) {
-            embed_q4_0<true><<<blocks, 256, 0, stream>>>(
-                (const uint8_t*)m->tok_emb_pw, m->tok_emb_sc, m->x, step_params, 0, D
-            );
-        } else {
-            embed_q4_0<false><<<blocks, 256, 0, stream>>>(
-                (const uint8_t*)m->tok_emb_pw, m->tok_emb_sc, m->x, step_params, 0, D
-            );
-        }
-    }
-
-    // 2. Transformer layers: 8 kernels each
-    for (int32_t l = 0; l < m->n_layers; ++l) {
-        const LevLayerWeights& lw = m->layers[l];
-        __half* kc = (__half*)m->k_cache + (size_t)l * kv_layer_elems;
-        __half* vc = (__half*)m->v_cache + (size_t)l * kv_layer_elems;
-
-        // 2a. Pre-attention RMSNorm + quant -> buffer A
-        rmsnorm_quant_f32<<<1, 256, 0, stream>>>(
-            m->x, lw.attn_norm, m->qxe, m->qxo, m->sx, m->sumq, D, m->rms_eps
-        );
-
-        // 2b. Fused Q + K + V projection
-        launch_dp4a_qkv(
-            lw, m->qxe, m->qxo, m->sx, m->sumq,
-            m->q, m->k, m->v, q_dim, kv_dim, D, f16, stream
-        );
-
-        // 2c. RoPE + FP16 KV-cache append (pos from d_step_params[1])
-        {
-            int32_t total_q_pairs = m->n_heads * (m->head_dim >> 1);
-            int32_t blocks = (total_q_pairs + 255) / 256;
-            rope_and_kv_store<<<blocks, 256, 0, stream>>>(
-                m->q, m->k, m->v, kc, vc, s->d_inv_freq,
-                step_params, 0,
-                m->n_heads, m->n_kv_heads, m->head_dim, m->rope_theta
-            );
-        }
-
-        // 2d. Fused GQA attention + quant -> buffer A
-        attn_decode_gqa_quant<<<m->n_heads, m->head_dim, 0, stream>>>(
-            m->q, kc, vc, m->attn_out,
-            m->qxe, m->qxo, m->sx, m->sumq,
-            step_params, 1,
-            m->n_heads, m->n_kv_heads, m->head_dim, fuse_attn_quant
-        );
-        if (!fuse_attn_quant) {
-            launch_quant_x(m->attn_out, m->qxe, m->qxo, m->sx, m->sumq, q_dim, stream);
-        }
-
-        // 2e. Attention output projection + residual add into x
-        launch_dp4a(
-            lw.wo_pw, lw.wo_sc, m->qxe, m->qxo, m->sx, m->sumq,
-            nullptr, m->x, D, q_dim, 1, f16, stream
-        );
-
-        // 2f. Pre-MLP RMSNorm + quant -> buffer A
-        rmsnorm_quant_f32<<<1, 256, 0, stream>>>(
-            m->x, lw.ffn_norm, m->qxe, m->qxo, m->sx, m->sumq, D, m->rms_eps
-        );
-
-        // 2g. Fused Gate + Up + SwiGLU + quant (buffer A -> buffer B)
-        launch_gate_up_swiglu_quant(
-            lw, m->qxe, m->qxo, m->sx, m->sumq,
-            s->qxe2, s->qxo2, s->sx2, s->sumq2,
-            I, D, f16, stream
-        );
-
-        // 2h. Down projection (buffer B) + residual add into x
-        launch_dp4a(
-            lw.wdown_pw, lw.wdown_sc, s->qxe2, s->qxo2, s->sx2, s->sumq2,
-            nullptr, m->x, D, I, 1, f16, stream
-        );
-    }
-
-    // 3. Final RMSNorm + fused LM head + 2-stage greedy argmax
-    if (compute_logits != 0) {
-        rmsnorm_quant_f32<<<1, 256, 0, stream>>>(
-            m->x, m->out_norm, m->qxe, m->qxo, m->sx, m->sumq, D, m->rms_eps
-        );
-        launch_lm_head_argmax(
-            m->lm_head_pw, m->lm_head_sc,
-            m->qxe, m->qxo, m->sx, m->sumq,
-            m->logits, s->d_argmax_vals, s->d_argmax_idxs, next_tok,
-            m->vocab_size, D, f16, stream
-        );
-    }
-}
-
-int lev_session_destroy(void* session_ptr);
-
-int lev_session_create_k(
-    const LevModelDesc* m,
-    int32_t enable_graph,
-    int32_t steps_per_launch,
-    void** out_session
-) {
-    if (m == nullptr || out_session == nullptr || m->layers == nullptr || m->n_layers <= 0) {
-        return (int)cudaErrorInvalidValue;
-    }
-    if (steps_per_launch < 1 || steps_per_launch > LEV_MAX_STEPS) {
-        return (int)cudaErrorInvalidValue;
-    }
-    *out_session = nullptr;
-
-    LevDecodeSession* s = (LevDecodeSession*)calloc(1, sizeof(LevDecodeSession));
-    if (s == nullptr) {
-        return (int)cudaErrorMemoryAllocation;
-    }
-    s->desc = *m;
-    s->graph_enabled = enable_graph ? 1 : 0;
-    s->graph_captured = 0;
-    s->steps_per_launch = steps_per_launch;
-
-    size_t layers_bytes = (size_t)m->n_layers * sizeof(LevLayerWeights);
-    s->layers_copy = (LevLayerWeights*)malloc(layers_bytes);
-    if (s->layers_copy == nullptr) {
-        free(s);
-        return (int)cudaErrorMemoryAllocation;
-    }
-    memcpy(s->layers_copy, m->layers, layers_bytes);
-    s->desc.layers = s->layers_copy;
-
-    cudaError_t err = cudaStreamCreateWithFlags(&s->stream, cudaStreamNonBlocking);
-    if (err != cudaSuccess) {
-        lev_session_destroy(s);
-        return (int)err;
-    }
-
-    int32_t half_dim = m->head_dim >> 1;
-    int32_t ng_i = m->intermediate_size / LEV_Q4_GROUP_SIZE;
-    s->lm_blocks = (m->vocab_size + 8 * LEV_DP4A_R - 1) / (8 * LEV_DP4A_R);
-
-    if ((err = cudaMalloc((void**)&s->d_step_params, (size_t)LEV_MAX_STEPS * 2 * sizeof(int32_t))) != cudaSuccess ||
-        (err = cudaHostAlloc((void**)&s->h_step_params, (size_t)LEV_MAX_STEPS * 2 * sizeof(int32_t), cudaHostAllocDefault)) != cudaSuccess ||
-        (err = cudaMalloc((void**)&s->d_next_toks, (size_t)LEV_MAX_STEPS * sizeof(int32_t))) != cudaSuccess ||
-        (err = cudaHostAlloc((void**)&s->h_next_toks, (size_t)LEV_MAX_STEPS * sizeof(int32_t), cudaHostAllocDefault)) != cudaSuccess ||
-        (err = cudaMalloc((void**)&s->d_inv_freq, (size_t)half_dim * sizeof(float))) != cudaSuccess ||
-        (err = cudaMalloc((void**)&s->d_argmax_vals, (size_t)s->lm_blocks * sizeof(float))) != cudaSuccess ||
-        (err = cudaMalloc((void**)&s->d_argmax_idxs, (size_t)s->lm_blocks * sizeof(int32_t))) != cudaSuccess ||
-        (err = cudaMalloc((void**)&s->qxe2, (size_t)ng_i * 4 * sizeof(int32_t))) != cudaSuccess ||
-        (err = cudaMalloc((void**)&s->qxo2, (size_t)ng_i * 4 * sizeof(int32_t))) != cudaSuccess ||
-        (err = cudaMalloc((void**)&s->sx2, (size_t)ng_i * sizeof(float))) != cudaSuccess ||
-        (err = cudaMalloc((void**)&s->sumq2, (size_t)ng_i * sizeof(int32_t))) != cudaSuccess) {
-        lev_session_destroy(s);
-        return (int)err;
-    }
-
-    // Precompute RoPE inv_freq once (same powf expression as the inline kernel).
-    int32_t freq_blocks = (half_dim + 127) / 128;
-    init_rope_inv_freq<<<freq_blocks, 128, 0, s->stream>>>(
-        s->d_inv_freq, half_dim, m->head_dim, m->rope_theta
-    );
-    err = cudaStreamSynchronize(s->stream);
-    if (err != cudaSuccess) {
-        lev_session_destroy(s);
-        return (int)err;
-    }
-
-    *out_session = (void*)s;
-    return 0;
-}
-
-int lev_session_create(
-    const LevModelDesc* m,
-    int32_t enable_graph,
-    void** out_session
-) {
-    return lev_session_create_k(m, enable_graph, 1, out_session);
-}
-
-// Capture K decode steps + the H2D/D2H copies into one graph. The graph is
-// replayed once per K tokens; only the launch-time H2D contents change.
-static cudaError_t lev_capture_graph(LevDecodeSession* s) {
-    cudaStream_t stream = s->stream;
-    const int32_t K = s->steps_per_launch;
-    cudaError_t err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
-    if (err != cudaSuccess) {
-        return err;
-    }
-    (void)cudaMemcpyAsync(
-        s->d_step_params, s->h_step_params, 2 * sizeof(int32_t),
-        cudaMemcpyHostToDevice, stream
-    );
-    for (int32_t i = 0; i < K; ++i) {
-        if (i > 0) {
-            advance_step_params<<<1, 1, 0, stream>>>(
-                s->d_step_params + (size_t)i * 2, s->d_step_params + 1,
-                s->d_next_toks + (i - 1), i
-            );
-        }
-        lev_launch_session_ops(s, 1, i);
-    }
-    (void)cudaMemcpyAsync(
-        s->h_next_toks, s->d_next_toks, (size_t)K * sizeof(int32_t),
-        cudaMemcpyDeviceToHost, stream
-    );
-    cudaGraph_t graph = nullptr;
-    err = cudaStreamEndCapture(stream, &graph);
-    if (err != cudaSuccess) {
-        if (graph != nullptr) {
-            cudaGraphDestroy(graph);
-        }
-        return err;
-    }
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
-    cudaError_t inst_err = cudaGraphInstantiate(&s->graph_logits, graph, 0);
-#elif defined(CUDART_VERSION) && CUDART_VERSION >= 11040
-    cudaError_t inst_err = cudaGraphInstantiateWithFlags(&s->graph_logits, graph, 0);
-#else
-    cudaError_t inst_err = cudaGraphInstantiate(&s->graph_logits, graph, nullptr, nullptr, 0);
-#endif
-    cudaGraphDestroy(graph);
-    if (inst_err != cudaSuccess) {
-        return inst_err;
-    }
-    s->graph_captured = 1;
-    return cudaSuccess;
-}
-
-// Launch one K-step graph (or K single steps when graphs are unavailable).
-// out_tokens receives all K greedy tokens; the caller feeds the last one back.
-int lev_session_step_k(
-    void* session_ptr,
-    int32_t token_id,
-    int32_t pos,
-    int32_t* out_tokens
-) {
-    if (session_ptr == nullptr) {
-        return (int)cudaErrorInvalidValue;
-    }
-    LevDecodeSession* s = (LevDecodeSession*)session_ptr;
-    const int32_t K = s->steps_per_launch;
-    if (pos < 0 || pos + K > s->desc.max_seq) {
-        return (int)cudaErrorInvalidValue;
-    }
-
-    if (s->graph_enabled && !s->graph_captured) {
-        cudaError_t sync_err = cudaStreamSynchronize(s->stream);
-        if (sync_err != cudaSuccess) {
-            return (int)sync_err;
-        }
-        cudaError_t cap_err = lev_capture_graph(s);
-        if (cap_err != cudaSuccess) {
-            s->graph_enabled = 0;
-            (void)cudaGetLastError();
-        }
-    }
-
-    if (s->graph_captured) {
-        volatile int32_t* h = s->h_step_params;
-        h[0] = token_id;
-        h[1] = pos;
-        cudaError_t err = cudaGraphLaunch(s->graph_logits, s->stream);
-        if (err != cudaSuccess) {
-            return (int)err;
-        }
-        err = cudaStreamSynchronize(s->stream);
-        if (err != cudaSuccess) {
-            return (int)err;
-        }
-        if (out_tokens != nullptr) {
-            volatile int32_t* hout = s->h_next_toks;
-            for (int32_t i = 0; i < K; ++i) {
-                out_tokens[i] = hout[i];
-            }
-        }
-        return 0;
-    }
-
-    // Fallback: K sequential single steps; the host feeds each token.
-    int32_t tok = token_id;
-    for (int32_t i = 0; i < K; ++i) {
-        volatile int32_t* h = s->h_step_params;
-        h[0] = tok;
-        h[1] = pos + i;
-        cudaError_t err = cudaMemcpyAsync(
-            s->d_step_params, s->h_step_params, 2 * sizeof(int32_t),
-            cudaMemcpyHostToDevice, s->stream
-        );
-        if (err != cudaSuccess) {
-            return (int)err;
-        }
-        lev_launch_session_ops(s, 1, 0);
-        err = cudaGetLastError();
-        if (err != cudaSuccess) {
-            return (int)err;
-        }
-        err = cudaMemcpyAsync(
-            s->h_next_toks, s->d_next_toks, sizeof(int32_t),
-            cudaMemcpyDeviceToHost, s->stream
-        );
-        if (err != cudaSuccess) {
-            return (int)err;
-        }
-        err = cudaStreamSynchronize(s->stream);
-        if (err != cudaSuccess) {
-            return (int)err;
-        }
-        tok = s->h_next_toks[0];
-        if (out_tokens != nullptr) {
-            out_tokens[i] = tok;
-        }
-    }
-    return 0;
-}
-
-int lev_session_step(
-    void* session_ptr,
-    int32_t token_id,
-    int32_t pos,
-    int32_t compute_logits,
-    int32_t* out_next_tok
-) {
-    if (session_ptr == nullptr) {
-        return (int)cudaErrorInvalidValue;
-    }
-    LevDecodeSession* s = (LevDecodeSession*)session_ptr;
-    if (pos < 0 || pos >= s->desc.max_seq) {
-        return (int)cudaErrorInvalidValue;
-    }
-
-    // Non-final prefill tokens: enqueue and return without any host sync.
-    if (compute_logits == 0) {
-        set_step_params<<<1, 1, 0, s->stream>>>(s->d_step_params, token_id, pos);
-        lev_launch_session_ops(s, 0, 0);
-        return (int)cudaGetLastError();
-    }
-
-    // K=1 sessions use the captured graph. K>1 sessions run a single
-    // non-graph step (prefill) instead of their multi-step decode graph.
-    if (s->steps_per_launch == 1) {
-        return lev_session_step_k(s, token_id, pos, out_next_tok);
-    }
-
-    volatile int32_t* h = s->h_step_params;
-    h[0] = token_id;
-    h[1] = pos;
-    cudaError_t err = cudaMemcpyAsync(
-        s->d_step_params, s->h_step_params, 2 * sizeof(int32_t),
-        cudaMemcpyHostToDevice, s->stream
-    );
-    if (err != cudaSuccess) {
-        return (int)err;
-    }
-    lev_launch_session_ops(s, 1, 0);
-    err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        return (int)err;
-    }
-    err = cudaMemcpyAsync(
-        s->h_next_toks, s->d_next_toks, sizeof(int32_t),
-        cudaMemcpyDeviceToHost, s->stream
-    );
-    if (err != cudaSuccess) {
-        return (int)err;
-    }
-    err = cudaStreamSynchronize(s->stream);
-    if (err != cudaSuccess) {
-        return (int)err;
-    }
-    if (out_next_tok != nullptr) {
-        *out_next_tok = s->h_next_toks[0];
-    }
-    return 0;
-}
-
-int lev_session_read_logits(void* session_ptr, float* host_dst) {
-    if (session_ptr == nullptr || host_dst == nullptr) {
-        return (int)cudaErrorInvalidValue;
-    }
-    LevDecodeSession* s = (LevDecodeSession*)session_ptr;
-    size_t bytes = (size_t)s->desc.vocab_size * sizeof(float);
-    cudaError_t err = cudaMemcpyAsync(
-        host_dst, s->desc.logits, bytes, cudaMemcpyDeviceToHost, s->stream
-    );
-    if (err != cudaSuccess) {
-        return (int)err;
-    }
-    return (int)cudaStreamSynchronize(s->stream);
-}
-
-int lev_session_sync(void* session_ptr) {
-    if (session_ptr == nullptr) {
-        return (int)cudaErrorInvalidValue;
-    }
-    LevDecodeSession* s = (LevDecodeSession*)session_ptr;
-    return (int)cudaStreamSynchronize(s->stream);
-}
-
-int lev_session_graph_active(void* session_ptr) {
-    if (session_ptr == nullptr) {
-        return 0;
-    }
-    LevDecodeSession* s = (LevDecodeSession*)session_ptr;
-    return s->graph_captured ? 1 : 0;
-}
-
-int lev_session_destroy(void* session_ptr) {
-    if (session_ptr == nullptr) {
-        return 0;
-    }
-    LevDecodeSession* s = (LevDecodeSession*)session_ptr;
-    if (s->stream != nullptr) {
-        cudaStreamSynchronize(s->stream);
-    }
-    if (s->graph_captured && s->graph_logits != nullptr) {
-        cudaGraphExecDestroy(s->graph_logits);
-    }
-    if (s->stream != nullptr) {
-        cudaStreamDestroy(s->stream);
-    }
-    if (s->d_step_params != nullptr) cudaFree(s->d_step_params);
-    if (s->h_step_params != nullptr) cudaFreeHost(s->h_step_params);
-    if (s->d_next_toks != nullptr) cudaFree(s->d_next_toks);
-    if (s->h_next_toks != nullptr) cudaFreeHost(s->h_next_toks);
-    if (s->d_inv_freq != nullptr) cudaFree(s->d_inv_freq);
-    if (s->d_argmax_vals != nullptr) cudaFree(s->d_argmax_vals);
-    if (s->d_argmax_idxs != nullptr) cudaFree(s->d_argmax_idxs);
-    if (s->qxe2 != nullptr) cudaFree(s->qxe2);
-    if (s->qxo2 != nullptr) cudaFree(s->qxo2);
-    if (s->sx2 != nullptr) cudaFree(s->sx2);
-    if (s->sumq2 != nullptr) cudaFree(s->sumq2);
-    if (s->layers_copy != nullptr) free(s->layers_copy);
-    free(s);
-    return 0;
-}
-
-// Backward-compatible stateless single-step launcher (same fused kernels, no graph).
-int lev_decode_step(
-    const LevModelDesc* m,
-    int32_t token_id,
-    int32_t pos,
-    int32_t compute_logits,
-    void* stream_ptr
-) {
-    if (m == nullptr || pos < 0 || pos >= m->max_seq) {
-        return (int)cudaErrorInvalidValue;
-    }
-    cudaStream_t stream = (cudaStream_t)stream_ptr;
-    const int32_t D = m->hidden_size;
-    const int32_t I = m->intermediate_size;
-    const int32_t q_dim = m->n_heads * m->head_dim;
-    const int32_t kv_dim = m->n_kv_heads * m->head_dim;
-    const size_t kv_layer_elems = (size_t)m->max_seq * (size_t)kv_dim;
-    const int32_t fuse_attn_quant = ((m->head_dim & 31) == 0) ? 1 : 0;
-    const int32_t f16 = m->scales_f16;
-
-    {
-        int32_t pairs = D >> 1;
-        int32_t blocks = (pairs + 255) / 256;
-        if (f16) {
-            embed_q4_0<true><<<blocks, 256, 0, stream>>>(
-                (const uint8_t*)m->tok_emb_pw, m->tok_emb_sc, m->x, nullptr, token_id, D
-            );
-        } else {
-            embed_q4_0<false><<<blocks, 256, 0, stream>>>(
-                (const uint8_t*)m->tok_emb_pw, m->tok_emb_sc, m->x, nullptr, token_id, D
-            );
-        }
-    }
-
-    for (int32_t l = 0; l < m->n_layers; ++l) {
-        const LevLayerWeights& lw = m->layers[l];
-        __half* kc = (__half*)m->k_cache + (size_t)l * kv_layer_elems;
-        __half* vc = (__half*)m->v_cache + (size_t)l * kv_layer_elems;
-
-        rmsnorm_quant_f32<<<1, 256, 0, stream>>>(
-            m->x, lw.attn_norm, m->qxe, m->qxo, m->sx, m->sumq, D, m->rms_eps
-        );
-        launch_dp4a_qkv(
-            lw, m->qxe, m->qxo, m->sx, m->sumq,
-            m->q, m->k, m->v, q_dim, kv_dim, D, f16, stream
-        );
-
-        {
-            int32_t total_q_pairs = m->n_heads * (m->head_dim >> 1);
-            int32_t blocks = (total_q_pairs + 255) / 256;
-            rope_and_kv_store<<<blocks, 256, 0, stream>>>(
-                m->q, m->k, m->v, kc, vc, nullptr, nullptr, pos,
-                m->n_heads, m->n_kv_heads, m->head_dim, m->rope_theta
-            );
-        }
-
-        attn_decode_gqa_quant<<<m->n_heads, m->head_dim, 0, stream>>>(
-            m->q, kc, vc, m->attn_out,
-            m->qxe, m->qxo, m->sx, m->sumq,
-            nullptr, pos + 1,
-            m->n_heads, m->n_kv_heads, m->head_dim, fuse_attn_quant
-        );
-        if (!fuse_attn_quant) {
-            launch_quant_x(m->attn_out, m->qxe, m->qxo, m->sx, m->sumq, q_dim, stream);
-        }
-
-        launch_dp4a(
-            lw.wo_pw, lw.wo_sc, m->qxe, m->qxo, m->sx, m->sumq,
-            nullptr, m->x, D, q_dim, 1, f16, stream
-        );
-
-        rmsnorm_quant_f32<<<1, 256, 0, stream>>>(
-            m->x, lw.ffn_norm, m->qxe, m->qxo, m->sx, m->sumq, D, m->rms_eps
-        );
-        launch_dp4a(lw.wgate_pw, lw.wgate_sc, m->qxe, m->qxo, m->sx, m->sumq,
-                    nullptr, m->gate, I, D, 0, f16, stream);
-        launch_dp4a(lw.wup_pw, lw.wup_sc, m->qxe, m->qxo, m->sx, m->sumq,
-                    nullptr, m->up, I, D, 0, f16, stream);
-        {
-            int32_t ng_i = I / LEV_Q4_GROUP_SIZE;
-            int32_t blocks = (ng_i + 7) / 8;
-            swiglu_quant_f32<<<blocks, 256, 0, stream>>>(
-                m->gate, m->up, m->qxe, m->qxo, m->sx, m->sumq, ng_i
-            );
-        }
-        launch_dp4a(lw.wdown_pw, lw.wdown_sc, m->qxe, m->qxo, m->sx, m->sumq,
-                    nullptr, m->x, D, I, 1, f16, stream);
-    }
-
-    if (compute_logits != 0) {
-        rmsnorm_quant_f32<<<1, 256, 0, stream>>>(
-            m->x, m->out_norm, m->qxe, m->qxo, m->sx, m->sumq, D, m->rms_eps
-        );
-        launch_dp4a(
-            m->lm_head_pw, m->lm_head_sc,
-            m->qxe, m->qxo, m->sx, m->sumq,
-            nullptr, m->logits, m->vocab_size, D, 0, f16, stream
-        );
-        argmax_f32<<<1, 256, 0, stream>>>(m->logits, m->next_tok, m->vocab_size);
-    }
-
-    return (int)cudaGetLastError();
-}
-
-// Thin CUDA runtime helpers so Python driver needs no cupy/torch/pycuda.
-int lev_cuda_malloc(void** ptr, size_t bytes) {
-    return (int)cudaMalloc(ptr, bytes);
-}
-
-int lev_cuda_free(void* ptr) {
-    return (int)cudaFree(ptr);
-}
-
-int lev_cuda_memcpy_h2d(void* dst, const void* src, size_t bytes) {
-    return (int)cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice);
-}
-
-int lev_cuda_memcpy_d2h(void* dst, const void* src, size_t bytes) {
-    return (int)cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost);
-}
-
-int lev_cuda_memset(void* dst, int value, size_t bytes) {
-    return (int)cudaMemset(dst, value, bytes);
-}
-
-int lev_cuda_sync(void) {
-    return (int)cudaDeviceSynchronize();
-}
-
-int lev_cuda_device_name(char* buf, int32_t buf_len) {
-    cudaDeviceProp prop;
-    cudaError_t err = cudaGetDeviceProperties(&prop, 0);
-    if (err != cudaSuccess) {
-        return (int)err;
-    }
-    int i = 0;
-    for (; i + 1 < buf_len && prop.name[i] != '\0'; ++i) {
-        buf[i] = prop.name[i];
-    }
-    if (buf_len > 0) {
-        buf[i] = '\0';
-    }
-    return 0;
-}
-
-}  // extern "C"
-"""
+try:
+    from whole_model_cuda import CUDA_SRC
+except ImportError:
+    # Standalone single-file mode (e.g. Colab): fetch the split-out module.
+    _CUDA_SRC_URL = (
+        "https://raw.githubusercontent.com/dhihm/leviathan/main/"
+        "tools/cuda-prototype/whole_model_cuda.py"
+    )
+    print(f"[cuda-src] fetching {_CUDA_SRC_URL}", flush=True)
+    _cuda_ns: Dict[str, Any] = {"__name__": "whole_model_cuda"}
+    exec(
+        urllib.request.urlopen(_CUDA_SRC_URL, timeout=30).read().decode("utf-8"),
+        _cuda_ns,
+    )
+    CUDA_SRC = _cuda_ns["CUDA_SRC"]
 
 
 # ---------------------------------------------------------------------------
@@ -2327,6 +432,21 @@ class LevLayerWeights(ctypes.Structure):
     ]
 
 
+class LevKernelSched(ctypes.Structure):
+    """Cycle 2 per-shape kernel schedule baked into LevModelDesc.
+
+    -1 selects the current baseline launcher; otherwise a (R, U) candidate id.
+    """
+
+    _fields_ = [
+        ("matvec_wo_cand", ctypes.c_int32),
+        ("matvec_wo_wpb", ctypes.c_int32),
+        ("matvec_down_cand", ctypes.c_int32),
+        ("matvec_down_wpb", ctypes.c_int32),
+        ("gate_up_cand", ctypes.c_int32),
+    ]
+
+
 class LevModelDesc(ctypes.Structure):
     _fields_ = [
         ("n_layers", ctypes.c_int32),
@@ -2362,6 +482,7 @@ class LevModelDesc(ctypes.Structure):
         ("sumq", ctypes.c_void_p),
         ("k_cache", ctypes.c_void_p),
         ("v_cache", ctypes.c_void_p),
+        ("sched", LevKernelSched),
     ]
 
 
@@ -2460,6 +581,57 @@ def compile_cuda_so(arch: Optional[str] = None) -> ctypes.CDLL:
     lib.lev_session_graph_active.restype = ctypes.c_int
     lib.lev_session_destroy.argtypes = [ctypes.c_void_p]
     lib.lev_session_destroy.restype = ctypes.c_int
+
+    # Cycle 2 per-shape kernel qualification entry points.
+    _matvec_run_args = [
+        ctypes.c_int32,      # cand (-1 = current baseline launcher)
+        ctypes.c_int32,      # wpb
+        ctypes.c_void_p,     # pw
+        ctypes.c_void_p,     # sc
+        ctypes.c_void_p,     # qxe
+        ctypes.c_void_p,     # qxo
+        ctypes.c_void_p,     # sx
+        ctypes.c_void_p,     # sumq
+        ctypes.c_void_p,     # bias
+        ctypes.c_void_p,     # y
+        ctypes.c_int32,      # m
+        ctypes.c_int32,      # k
+        ctypes.c_int32,      # add_to_y
+        ctypes.c_int32,      # scales_f16
+    ]
+    lib.lev_q4_matvec_run.argtypes = _matvec_run_args
+    lib.lev_q4_matvec_run.restype = ctypes.c_int
+    lib.lev_q4_matvec_bench.argtypes = _matvec_run_args + [
+        ctypes.c_int32,      # reps
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.lev_q4_matvec_bench.restype = ctypes.c_int
+
+    _gate_up_run_args = [
+        ctypes.c_int32,      # cand
+        ctypes.c_void_p,     # wg_pw
+        ctypes.c_void_p,     # wg_sc
+        ctypes.c_void_p,     # wu_pw
+        ctypes.c_void_p,     # wu_sc
+        ctypes.c_void_p,     # qxe_in
+        ctypes.c_void_p,     # qxo_in
+        ctypes.c_void_p,     # sx_in
+        ctypes.c_void_p,     # sumq_in
+        ctypes.c_void_p,     # qxe_out
+        ctypes.c_void_p,     # qxo_out
+        ctypes.c_void_p,     # sx_out
+        ctypes.c_void_p,     # sumq_out
+        ctypes.c_int32,      # intermediate_size
+        ctypes.c_int32,      # hidden_size
+        ctypes.c_int32,      # scales_f16
+    ]
+    lib.lev_gate_up_run.argtypes = _gate_up_run_args
+    lib.lev_gate_up_run.restype = ctypes.c_int
+    lib.lev_gate_up_bench.argtypes = _gate_up_run_args + [
+        ctypes.c_int32,      # reps
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.lev_gate_up_bench.restype = ctypes.c_int
     return lib
 
 
@@ -2576,6 +748,13 @@ class CudaModelRunner:
             sumq=self._malloc(max_ng * 4),
             k_cache=self._malloc(kv_bytes),
             v_cache=self._malloc(kv_bytes),
+            sched=LevKernelSched(
+                matvec_wo_cand=-1,
+                matvec_wo_wpb=0,
+                matvec_down_cand=-1,
+                matvec_down_wpb=0,
+                gate_up_cand=-1,
+            ),
         )
         _check_cuda(self.lib.lev_cuda_sync(), "init_sync")
         self.create_session(self.steps_per_launch)
@@ -2610,6 +789,14 @@ class CudaModelRunner:
             f"h2d({arr.nbytes})",
         )
         return ptr
+
+    def _download(self, ptr: int, nbytes: int, dtype: Any = np.uint8) -> np.ndarray:
+        out = np.empty(nbytes // np.dtype(dtype).itemsize, dtype=dtype)
+        _check_cuda(
+            self.lib.lev_cuda_memcpy_d2h(out.ctypes.data, ptr, nbytes),
+            f"d2h({nbytes})",
+        )
+        return out
 
     def _upload_q4(self, reader: GGUFReader, name: str) -> Tuple[int, int]:
         pw, sc, _, _ = reader.read_q4_packed(name, scales_f16=self.scales_f16)
@@ -2827,6 +1014,521 @@ def select_k(records: List[Dict[str, Any]]) -> int:
     return int(max(passing, key=lambda r: r["tok_s"])["k"])
 
 
+# ---------------------------------------------------------------------------
+# Forge qualification, cycle 2: bounded per-shape kernel candidates.
+#
+# Candidate set per op:
+#   q4_matvec:         R x U x NW from the bounded sets above plus the current
+#                      baseline launchers (R=4/WPB=2 for m<=2048, R=8/WPB=8).
+#   q4_gate_up_swiglu: R x U with WPB = 32/R (one block = one 32-row group).
+#
+# Gate: candidate output buffers must be bitwise identical to the current
+# kernel's output on the same inputs. U is a load unroll that preserves the
+# per-lane group order and accumulation order, so bit-exactness is the
+# contract, not an accident. A float-only fallback tolerance is stated for
+# future variants that change the accumulation order; integer and quantized
+# outputs always require exact equality.
+#
+# Selection: fastest median CUDA-event time per launch among gate-passing
+# candidates, with the baseline always in the set so selection never has to
+# fall back outside the measured set.
+# ---------------------------------------------------------------------------
+MATVEC_REL_TOL = 1e-6
+
+
+def kernel_candidate_id(r: int, u: int) -> int:
+    """Compact candidate id: ri*3 + ui for R in {2,4,8,16}, U in {1,2,4}."""
+    ri = {2: 0, 4: 1, 8: 2, 16: 3}[int(r)]
+    ui = {1: 0, 2: 1, 4: 2}[int(u)]
+    return ri * 3 + ui
+
+
+def matvec_candidate_set() -> List[Dict[str, int]]:
+    """Bounded (R, U, WPB) set for the standalone q4_matvec op."""
+    cands = {(4, 1, 2), (8, 1, 8)}  # current kernel launchers (oracle configs)
+    for r in R_CANDIDATES:
+        for u in U_CANDIDATES:
+            if r * u > MAX_RU:
+                continue
+            for nw in NW_CANDIDATES:
+                cands.add((int(r), int(u), int(nw)))
+    return [
+        {"id": kernel_candidate_id(r, u), "r": r, "u": u, "wpb": nw}
+        for (r, u, nw) in sorted(cands)
+    ]
+
+
+def gate_up_candidate_set() -> List[Dict[str, int]]:
+    """Bounded (R, U) set for the fused gate/up/SwiGLU op; WPB = 32/R."""
+    out: List[Dict[str, int]] = []
+    for r in R_CANDIDATES:
+        for u in U_CANDIDATES:
+            if r * u > MAX_RU:
+                continue
+            out.append(
+                {
+                    "id": kernel_candidate_id(r, u),
+                    "r": int(r),
+                    "u": int(u),
+                    "wpb": 32 // int(r),
+                }
+            )
+    return out
+
+
+def kernel_set_spec() -> Dict[str, Any]:
+    return {
+        "r": list(R_CANDIDATES),
+        "u": list(U_CANDIDATES),
+        "nw": list(NW_CANDIDATES),
+        "max_ru": MAX_RU,
+        "matvec": matvec_candidate_set(),
+        "gate_up": gate_up_candidate_set(),
+    }
+
+
+def kernel_set_sha256() -> str:
+    return hashlib.sha256(
+        json.dumps(kernel_set_spec(), sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def kernel_gate_result(
+    out: np.ndarray,
+    oracle: np.ndarray,
+    rel_tol: float = MATVEC_REL_TOL,
+    require_exact: bool = False,
+) -> Dict[str, Any]:
+    """Bitwise gate with a stated float-only tolerance fallback.
+
+    Integer and quantized outputs (and any `require_exact` call) must match
+    exactly. Float outputs pass on bitwise equality, or within
+    `rel_tol * max(1, max|oracle|)` when the caller allows the tolerance.
+    """
+    out = np.ascontiguousarray(out)
+    oracle = np.ascontiguousarray(oracle)
+    if out.shape != oracle.shape or out.dtype != oracle.dtype:
+        return {"pass": False, "bitwise": False, "max_abs": None,
+                "reason": "shape/dtype mismatch"}
+    if out.dtype == np.float32:
+        bitwise = bool(np.array_equal(out.view(np.uint32), oracle.view(np.uint32)))
+    else:
+        bitwise = bool(np.array_equal(out, oracle))
+    if bitwise:
+        return {"pass": True, "bitwise": True, "max_abs": 0.0}
+    if out.dtype == np.float32:
+        diff = np.abs(out.astype(np.float64) - oracle.astype(np.float64))
+        max_abs = float(diff.max()) if diff.size else 0.0
+        scale = max(
+            1.0,
+            float(np.abs(oracle.astype(np.float64)).max()) if oracle.size else 0.0,
+        )
+        passed = (not require_exact) and max_abs <= rel_tol * scale
+        return {"pass": bool(passed), "bitwise": False, "max_abs": max_abs}
+    return {"pass": False, "bitwise": False, "max_abs": None}
+
+
+def select_kernel_candidate(
+    candidates: List[Dict[str, Any]], baseline: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Fastest gate-passing candidate; the baseline is always in the race."""
+    passing = [
+        c
+        for c in candidates
+        if c.get("gate", {}).get("pass") and c.get("median_ms") is not None
+    ]
+    if (
+        baseline.get("gate", {}).get("pass", True)
+        and baseline.get("median_ms") is not None
+    ):
+        passing = passing + [baseline]
+    if not passing:
+        return baseline
+    return min(passing, key=lambda c: c["median_ms"])
+
+
+def _bench_matvec(
+    lib: ctypes.CDLL,
+    cand: int,
+    wpb: int,
+    pw: int,
+    sc: int,
+    qxe: int,
+    qxo: int,
+    sx: int,
+    sumq: int,
+    y: int,
+    m: int,
+    k: int,
+    f16: int,
+    reps: int,
+    inner: int,
+) -> List[float]:
+    samples: List[float] = []
+    ms = ctypes.c_float(0.0)
+    for _ in range(max(1, reps)):
+        _check_cuda(
+            lib.lev_q4_matvec_bench(
+                cand, wpb, pw, sc, qxe, qxo, sx, sumq, None, y,
+                m, k, 0, f16, inner, ctypes.pointer(ms),
+            ),
+            "lev_q4_matvec_bench",
+        )
+        samples.append(ms.value / max(1, inner))
+    return [round(s, 9) for s in samples]
+
+
+def _bench_gate_up(
+    lib: ctypes.CDLL,
+    cand: int,
+    wg_pw: int,
+    wg_sc: int,
+    wu_pw: int,
+    wu_sc: int,
+    qxe: int,
+    qxo: int,
+    sx: int,
+    sumq: int,
+    qxe_o: int,
+    qxo_o: int,
+    sx_o: int,
+    sumq_o: int,
+    I: int,
+    D: int,
+    f16: int,
+    reps: int,
+    inner: int,
+) -> List[float]:
+    samples: List[float] = []
+    ms = ctypes.c_float(0.0)
+    for _ in range(max(1, reps)):
+        _check_cuda(
+            lib.lev_gate_up_bench(
+                cand, wg_pw, wg_sc, wu_pw, wu_sc, qxe, qxo, sx, sumq,
+                qxe_o, qxo_o, sx_o, sumq_o, I, D, f16, inner, ctypes.pointer(ms),
+            ),
+            "lev_gate_up_bench",
+        )
+        samples.append(ms.value / max(1, inner))
+    return [round(s, 9) for s in samples]
+
+
+def qualify_kernels(
+    runner: CudaModelRunner,
+    reps: int = 3,
+    inner: int = 20,
+) -> Dict[str, Any]:
+    """Qualify the bounded per-shape kernel candidates on the live model.
+
+    Uses layer-0 weights (performance is shape-dependent, not value-dependent)
+    and deterministic synthetic quantized activations. Every candidate is
+    gated bitwise against the current kernel on the same device buffers, then
+    timed with CUDA events. Returns the kernel section of the manifest.
+    """
+    lib = runner.lib
+    f16 = 1 if runner.scales_f16 else 0
+    D = runner.hidden_size
+    I = runner.intermediate_size
+    q_dim = runner.n_heads * runner.head_dim
+    lw = runner.layers_arr[0]
+    buckets: List[Dict[str, Any]] = []
+
+    matvec_sites = [
+        ("attn_output", int(lw.wo_pw), int(lw.wo_sc), D, q_dim),
+        ("ffn_down", int(lw.wdown_pw), int(lw.wdown_sc), D, I),
+    ]
+    for site, pw, sc, m, k in matvec_sites:
+        ng = k // 32
+        rng = np.random.default_rng(0xC0FFEE + m * 7919 + k)
+        qxe = rng.integers(-(2**31), 2**31 - 1, size=ng * 4, dtype=np.int32)
+        qxo = rng.integers(-(2**31), 2**31 - 1, size=ng * 4, dtype=np.int32)
+        sx = rng.uniform(0.001, 0.05, size=ng).astype(np.float32)
+        sumq = rng.integers(-4000, 4001, size=ng, dtype=np.int32)
+        d_qxe = runner._upload(qxe)
+        d_qxo = runner._upload(qxo)
+        d_sx = runner._upload(sx)
+        d_sumq = runner._upload(sumq)
+        d_y = runner._malloc(m * 4)
+
+        def run(cand: int, wpb: int) -> None:
+            _check_cuda(
+                lib.lev_q4_matvec_run(
+                    cand, wpb, pw, sc, d_qxe, d_qxo, d_sx, d_sumq, None, d_y,
+                    m, k, 0, f16,
+                ),
+                "lev_q4_matvec_run",
+            )
+
+        run(-1, 0)
+        oracle = runner._download(d_y, m * 4, np.float32).copy()
+        base_r = 4 if m <= 2048 else 8
+        base_wpb = 2 if m <= 2048 else 8
+        baseline = {
+            "id": -1,
+            "r": base_r,
+            "u": 1,
+            "wpb": base_wpb,
+            "gate": {"pass": True, "bitwise": True, "max_abs": 0.0},
+            "samples_ms": _bench_matvec(
+                lib, -1, 0, pw, sc, d_qxe, d_qxo, d_sx, d_sumq, d_y,
+                m, k, f16, reps, inner,
+            ),
+        }
+        baseline["median_ms"] = statistics.median(baseline["samples_ms"])
+
+        cands: List[Dict[str, Any]] = []
+        for c in matvec_candidate_set():
+            rec = dict(c)
+            try:
+                _check_cuda(lib.lev_cuda_memset(d_y, 0, m * 4), "memset(y)")
+                run(c["id"], c["wpb"])
+                out = runner._download(d_y, m * 4, np.float32)
+                rec["gate"] = kernel_gate_result(out, oracle)
+                if rec["gate"]["pass"]:
+                    rec["samples_ms"] = _bench_matvec(
+                        lib, c["id"], c["wpb"], pw, sc, d_qxe, d_qxo, d_sx, d_sumq,
+                        d_y, m, k, f16, reps, inner,
+                    )
+                    rec["median_ms"] = statistics.median(rec["samples_ms"])
+                else:
+                    rec["samples_ms"] = []
+                    rec["median_ms"] = None
+            except RuntimeError as exc:
+                rec["gate"] = {
+                    "pass": False, "bitwise": False, "max_abs": None,
+                    "reason": str(exc),
+                }
+                rec["samples_ms"] = []
+                rec["median_ms"] = None
+            cands.append(rec)
+
+        selected = select_kernel_candidate(cands, baseline)
+        bucket = {
+            "op": "q4_matvec",
+            "site": site,
+            "m": m,
+            "k": k,
+            "baseline": {
+                "id": baseline["id"],
+                "r": baseline["r"],
+                "u": baseline["u"],
+                "wpb": baseline["wpb"],
+                "samples_ms": baseline["samples_ms"],
+                "median_ms": baseline["median_ms"],
+            },
+            "candidates": cands,
+            "selected": {
+                "id": selected["id"],
+                "r": selected["r"],
+                "u": selected["u"],
+                "wpb": selected["wpb"],
+                "median_ms": selected["median_ms"],
+            },
+        }
+        buckets.append(bucket)
+        print(
+            f"[kernel] q4_matvec {m}x{k} ({site}): "
+            f"selected R={selected['r']} U={selected['u']} WPB={selected['wpb']} "
+            f"{selected['median_ms'] * 1e3:.1f} us vs baseline "
+            f"{baseline['median_ms'] * 1e3:.1f} us "
+            f"({len([c for c in cands if c['gate']['pass']])}/{len(cands)} gate-pass)",
+            flush=True,
+        )
+
+    # --- fused gate/up/SwiGLU bucket --------------------------------------
+    ng_d = D // 32
+    ng_i = I // 32
+    rng = np.random.default_rng(0xC0FFEE + I * 7919 + D)
+    qxe = rng.integers(-(2**31), 2**31 - 1, size=ng_d * 4, dtype=np.int32)
+    qxo = rng.integers(-(2**31), 2**31 - 1, size=ng_d * 4, dtype=np.int32)
+    sx = rng.uniform(0.001, 0.05, size=ng_d).astype(np.float32)
+    sumq = rng.integers(-4000, 4001, size=ng_d, dtype=np.int32)
+    d_qxe = runner._upload(qxe)
+    d_qxo = runner._upload(qxo)
+    d_sx = runner._upload(sx)
+    d_sumq = runner._upload(sumq)
+    d_qxe_o = runner._malloc(ng_i * 4 * 4)
+    d_qxo_o = runner._malloc(ng_i * 4 * 4)
+    d_sx_o = runner._malloc(ng_i * 4)
+    d_sumq_o = runner._malloc(ng_i * 4)
+    wg_pw, wg_sc = int(lw.wgate_pw), int(lw.wgate_sc)
+    wu_pw, wu_sc = int(lw.wup_pw), int(lw.wup_sc)
+
+    def run_gu(cand: int) -> None:
+        _check_cuda(
+            lib.lev_gate_up_run(
+                cand, wg_pw, wg_sc, wu_pw, wu_sc,
+                d_qxe, d_qxo, d_sx, d_sumq,
+                d_qxe_o, d_qxo_o, d_sx_o, d_sumq_o,
+                I, D, f16,
+            ),
+            "lev_gate_up_run",
+        )
+
+    def read_gu_outputs() -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        return (
+            runner._download(d_qxe_o, ng_i * 4 * 4, np.int32).copy(),
+            runner._download(d_qxo_o, ng_i * 4 * 4, np.int32).copy(),
+            runner._download(d_sx_o, ng_i * 4, np.float32).copy(),
+            runner._download(d_sumq_o, ng_i * 4, np.int32).copy(),
+        )
+
+    run_gu(-1)
+    oracle_gu = read_gu_outputs()
+    baseline = {
+        "id": -1,
+        "r": 4,
+        "u": 1,
+        "wpb": 8,
+        "gate": {"pass": True, "bitwise": True, "max_abs": 0.0},
+        "samples_ms": _bench_gate_up(
+            lib, -1, wg_pw, wg_sc, wu_pw, wu_sc,
+            d_qxe, d_qxo, d_sx, d_sumq,
+            d_qxe_o, d_qxo_o, d_sx_o, d_sumq_o,
+            I, D, f16, reps, inner,
+        ),
+    }
+    baseline["median_ms"] = statistics.median(baseline["samples_ms"])
+
+    cands = []
+    for c in gate_up_candidate_set():
+        rec = dict(c)
+        try:
+            _check_cuda(lib.lev_cuda_memset(d_qxe_o, 0, ng_i * 4 * 4), "memset")
+            _check_cuda(lib.lev_cuda_memset(d_qxo_o, 0, ng_i * 4 * 4), "memset")
+            _check_cuda(lib.lev_cuda_memset(d_sx_o, 0, ng_i * 4), "memset")
+            _check_cuda(lib.lev_cuda_memset(d_sumq_o, 0, ng_i * 4), "memset")
+            run_gu(c["id"])
+            outs = read_gu_outputs()
+            parts = {
+                name: kernel_gate_result(o, b, require_exact=True)
+                for name, o, b in zip(("qxe", "qxo", "sx", "sumq"), outs, oracle_gu)
+            }
+            gate = {
+                "pass": all(p["pass"] for p in parts.values()),
+                "bitwise": all(p["bitwise"] for p in parts.values()),
+                "max_abs": max(
+                    (p["max_abs"] for p in parts.values() if p["max_abs"] is not None),
+                    default=0.0,
+                ),
+            }
+            rec["gate"] = gate
+            if gate["pass"]:
+                rec["samples_ms"] = _bench_gate_up(
+                    lib, c["id"], wg_pw, wg_sc, wu_pw, wu_sc,
+                    d_qxe, d_qxo, d_sx, d_sumq,
+                    d_qxe_o, d_qxo_o, d_sx_o, d_sumq_o,
+                    I, D, f16, reps, inner,
+                )
+                rec["median_ms"] = statistics.median(rec["samples_ms"])
+            else:
+                rec["samples_ms"] = []
+                rec["median_ms"] = None
+        except RuntimeError as exc:
+            rec["gate"] = {
+                "pass": False, "bitwise": False, "max_abs": None,
+                "reason": str(exc),
+            }
+            rec["samples_ms"] = []
+            rec["median_ms"] = None
+        cands.append(rec)
+
+    selected = select_kernel_candidate(cands, baseline)
+    buckets.append(
+        {
+            "op": "q4_gate_up_swiglu",
+            "site": "ffn_gate_up",
+            "m": I,
+            "k": D,
+            "baseline": {
+                "id": -1,
+                "r": 4,
+                "u": 1,
+                "wpb": 8,
+                "samples_ms": baseline["samples_ms"],
+                "median_ms": baseline["median_ms"],
+            },
+            "candidates": cands,
+            "selected": {
+                "id": selected["id"],
+                "r": selected["r"],
+                "u": selected["u"],
+                "wpb": selected["wpb"],
+                "median_ms": selected["median_ms"],
+            },
+        }
+    )
+    print(
+        f"[kernel] q4_gate_up_swiglu {I}x{D}: "
+        f"selected R={selected['r']} U={selected['u']} WPB={selected['wpb']} "
+        f"{selected['median_ms'] * 1e3:.1f} us vs baseline "
+        f"{baseline['median_ms'] * 1e3:.1f} us "
+        f"({len([c for c in cands if c['gate']['pass']])}/{len(cands)} gate-pass)",
+        flush=True,
+    )
+
+    return {
+        "schema": "lev-kernel-candidates-1",
+        "candidate_set": kernel_set_spec(),
+        "candidate_set_sha256": kernel_set_sha256(),
+        "gate": {
+            "oracle": "current kernel on the same device buffers",
+            "pass_rule": "bitwise-identical output buffers (float fallback tolerance stated below)",
+            "float_tolerance": MATVEC_REL_TOL,
+        },
+        "measurement": {"reps": reps, "inner_launches": inner, "unit": "ms/launch"},
+        "buckets": buckets,
+    }
+
+
+def apply_kernel_sched(runner: CudaModelRunner, kernels: Dict[str, Any]) -> None:
+    """Copy the selected per-shape candidates into LevModelDesc.sched."""
+    by_site = {b["site"]: b["selected"] for b in kernels["buckets"]}
+    wo = by_site["attn_output"]
+    down = by_site["ffn_down"]
+    gu = by_site["ffn_gate_up"]
+    runner.desc.sched.matvec_wo_cand = int(wo["id"])
+    runner.desc.sched.matvec_wo_wpb = int(wo.get("wpb", 0))
+    runner.desc.sched.matvec_down_cand = int(down["id"])
+    runner.desc.sched.matvec_down_wpb = int(down.get("wpb", 0))
+    runner.desc.sched.gate_up_cand = int(gu["id"])
+
+
+def reset_kernel_sched(runner: CudaModelRunner) -> None:
+    runner.desc.sched.matvec_wo_cand = -1
+    runner.desc.sched.matvec_wo_wpb = 0
+    runner.desc.sched.matvec_down_cand = -1
+    runner.desc.sched.matvec_down_wpb = 0
+    runner.desc.sched.gate_up_cand = -1
+
+
+def end_to_end_kernel_gate(
+    runner: CudaModelRunner,
+    kernels: Dict[str, Any],
+    prompt_tokens: List[int],
+    n_tokens: int = 8,
+) -> Dict[str, Any]:
+    """Token/logit gate of the selected kernel schedule vs the current kernels.
+
+    Leaves the runner on the selected schedule if the gate passes, and on the
+    baseline schedule if it fails (the manifest records the failure).
+    """
+    reset_kernel_sched(runner)
+    runner.create_session(1)
+    next_tok, pos = prefill(runner, prompt_tokens)
+    base = run_decode_k(runner, next_tok, pos, n_tokens, reps=1)
+    apply_kernel_sched(runner, kernels)
+    runner.create_session(1)
+    next_tok, pos = prefill(runner, prompt_tokens)
+    sel = run_decode_k(runner, next_tok, pos, n_tokens, reps=1)
+    gate = gate_vs_reference(sel["tokens"], sel["logits"], base["tokens"], base["logits"])
+    if not gate["pass"]:
+        reset_kernel_sched(runner)
+        runner.create_session(1)
+    gate["schedule_applied"] = bool(gate["pass"])
+    return gate
+
+
 def qualify_steps(
     runner: CudaModelRunner,
     prompt_tokens: List[int],
@@ -2891,6 +1593,8 @@ def build_manifest(
     arch: str,
     prompt_tokens: List[int],
     n_tokens: int,
+    kernels: Optional[Dict[str, Any]] = None,
+    kernel_e2e: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     baseline = next((r for r in records if r["k"] == 1), None)
     selected = next((r for r in records if r["k"] == selected_k), None)
@@ -2900,17 +1604,33 @@ def build_manifest(
         "device": {"name": gpu_name, "arch": arch},
         "model": identity["model"],
         "source": identity["source"],
+        "kernel_set": {
+            "sha256": (kernels or {}).get("candidate_set_sha256", kernel_set_sha256()),
+            "spec": (kernels or {}).get("candidate_set", kernel_set_spec()),
+        },
         "bucket": {
             "name": "short-context",
             "context_tokens_max": 128,
             "prompt_tokens": len(prompt_tokens),
         },
         "measurement": {"tokens": n_tokens, "reps": len(records[0]["samples_s"]) if records else 0},
+        "kernels": kernels or {},
+        "kernel_end_to_end": kernel_e2e or {},
+        "kernel_schedule_applied": bool((kernel_e2e or {}).get("schedule_applied", False)),
         "candidates": records,
         "selected": {
             "k": selected_k,
             "tok_s": selected["tok_s"] if selected else None,
             "median_s": selected["median_s"] if selected else None,
+            "kernels": {
+                b["site"]: {
+                    "id": b["selected"]["id"],
+                    "r": b["selected"]["r"],
+                    "u": b["selected"]["u"],
+                    "wpb": b["selected"]["wpb"],
+                }
+                for b in (kernels or {}).get("buckets", [])
+            },
         },
         "baseline": {
             "k": 1,
@@ -2931,10 +1651,15 @@ def manifest_identity_matches(
         return False
     model = manifest.get("model") or {}
     source = manifest.get("source") or {}
+    kernel_set = manifest.get("kernel_set") or {}
     return (
         model.get("sha256") == identity["model"]["sha256"]
         and source.get("cuda_sha256") == identity["source"]["cuda_sha256"]
         and (manifest.get("device") or {}).get("arch") == identity["device"]["arch"]
+        and (
+            "kernel_set" not in identity
+            or kernel_set.get("sha256") == identity["kernel_set"]["sha256"]
+        )
     )
 
 # ---------------------------------------------------------------------------
@@ -2943,12 +1668,14 @@ def manifest_identity_matches(
 def run_selftest() -> int:
     print("[selftest] running offline checks...")
 
-    # 1. Embedded CUDA source sync check (when whole_model.cu is alongside)
+    # 1. CUDA source sync check: whole_model_cuda.py CUDA_SRC vs whole_model.cu
     cu_file = Path(__file__).with_name("whole_model.cu")
     if cu_file.exists():
         disk_src = cu_file.read_text(encoding="utf-8")
-        assert CUDA_SRC == disk_src, "Embedded CUDA_SRC is out of sync with whole_model.cu"
-        print("  [ok] embedded CUDA_SRC matches whole_model.cu")
+        assert CUDA_SRC == disk_src, (
+            "whole_model_cuda.py CUDA_SRC is out of sync with whole_model.cu"
+        )
+        print("  [ok] whole_model_cuda.py CUDA_SRC matches whole_model.cu")
 
     # 2. GGUF v3 binary roundtrip + Q4_0 nibble repack check
     rng = np.random.default_rng(42)
@@ -3155,6 +1882,256 @@ def run_selftest() -> int:
     assert 64 % 8 == 0 and 64 // 8 == 8
     print("  [ok] K-step qualification: gate rejects failed candidates; manifest identity roundtrip")
 
+    # 4c. Cycle 2 kernel candidates: bounded set, ids, gate, selection, manifest
+    assert QUAL_SCHEMA == "lev-qualification-2"
+    mcands = matvec_candidate_set()
+    gcands = gate_up_candidate_set()
+    assert mcands and gcands
+    for c in mcands:
+        assert c["r"] in (2, 4, 8, 16) and c["u"] in (1, 2, 4)
+        assert c["wpb"] in (2, 4, 8, 16)
+        assert c["r"] * c["u"] <= MAX_RU
+        assert 0 <= c["id"] < 12
+        assert kernel_candidate_id(c["r"], c["u"]) == c["id"]
+    assert len({(c["id"], c["wpb"]) for c in mcands}) == len(mcands)
+    mset = {(c["r"], c["u"], c["wpb"]) for c in mcands}
+    assert (4, 1, 2) in mset, "current small-M matvec baseline must be a candidate"
+    assert (8, 1, 8) in mset, "current large-M matvec baseline must be a candidate"
+    for c in gcands:
+        assert c["wpb"] == 32 // c["r"] and c["r"] * c["u"] <= MAX_RU
+    gset = {(c["r"], c["u"], c["wpb"]) for c in gcands}
+    assert (4, 1, 8) in gset, "current gate/up baseline must be a candidate"
+    assert len({c["id"] for c in gcands}) == len(gcands)
+
+    # The U-deep load unroll must traverse exactly the baseline per-lane order.
+    for u in (1, 2, 4):
+        for ng in (1, 31, 32, 33, 47, 48, 49, 64, 280):
+            for lane in range(32):
+                base_order = list(range(lane, ng, 32))
+                unrolled_order = []
+                for g0 in range(lane, ng, 32 * u):
+                    for j in range(u):
+                        g = g0 + 32 * j
+                        if g < ng:
+                            unrolled_order.append(g)
+                assert unrolled_order == base_order, (u, ng, lane)
+
+    # Float32 emulation of the same two loop structures: the unrolled
+    # accumulation order is bitwise identical, including the tail.
+    for u in (1, 2, 4):
+        for ng in (1, 3, 31, 32, 33, 48, 64, 280):
+            rng_u = np.random.default_rng(7000 + ng * 10 + u)
+            terms = rng_u.standard_normal(ng * 4, dtype=np.float32)
+            for lane in range(32):
+                acc_a = np.float32(0.0)
+                for g in range(lane, ng, 32):
+                    acc_a = np.float32(acc_a + terms[g])
+                acc_b = np.float32(0.0)
+                for g0 in range(lane, ng, 32 * u):
+                    for j in range(u):
+                        g = g0 + 32 * j
+                        if g < ng:
+                            acc_b = np.float32(acc_b + terms[g])
+                assert acc_a.tobytes() == acc_b.tobytes(), (u, ng, lane)
+
+    oracle_f = np.array([1.0, -2.5, 3.25], dtype=np.float32)
+    g = kernel_gate_result(oracle_f.copy(), oracle_f)
+    assert g["pass"] and g["bitwise"] and g["max_abs"] == 0.0
+    g = kernel_gate_result(oracle_f + np.float32(1e-7), oracle_f)
+    assert g["pass"] and not g["bitwise"]
+    assert not kernel_gate_result(oracle_f + np.float32(1e-3), oracle_f)["pass"]
+    ints = np.array([1, 2, 3], dtype=np.int32)
+    assert kernel_gate_result(ints, ints, require_exact=True)["pass"]
+    assert not kernel_gate_result(ints + 1, ints, require_exact=True)["pass"]
+    fl = np.array([1.0], dtype=np.float32)
+    assert not kernel_gate_result(fl + np.float32(1e-7), fl, require_exact=True)["pass"]
+
+    def _cand(cid: int, r: int, u: int, wpb: int, ms: float, ok: bool) -> Dict[str, Any]:
+        return {
+            "id": cid, "r": r, "u": u, "wpb": wpb, "median_ms": ms,
+            "gate": {"pass": ok},
+        }
+
+    baseline = _cand(-1, 4, 1, 2, 1.0, True)
+    picked = select_kernel_candidate(
+        [
+            _cand(0, 2, 1, 4, 0.9, True),
+            _cand(3, 4, 1, 4, 0.5, True),
+            _cand(5, 4, 4, 4, 0.4, False),
+        ],
+        baseline,
+    )
+    assert picked["id"] == 3 and picked["median_ms"] == 0.5
+    assert select_kernel_candidate([_cand(0, 2, 1, 4, 0.1, False)], baseline)["id"] == -1
+    slower = select_kernel_candidate([_cand(3, 4, 1, 4, 1.5, True)], baseline)
+    assert slower["id"] == -1 and slower["median_ms"] == 1.0, (
+        "a slower gate-passing candidate must not displace the baseline"
+    )
+
+    kernels = {
+        "schema": "lev-kernel-candidates-1",
+        "candidate_set": kernel_set_spec(),
+        "candidate_set_sha256": kernel_set_sha256(),
+        "measurement": {"reps": 3, "inner_launches": 20, "unit": "ms/launch"},
+        "buckets": [
+            {
+                "op": "q4_matvec", "site": "attn_output", "m": 1536, "k": 1536,
+                "baseline": {"id": -1, "r": 4, "u": 1, "wpb": 2, "median_ms": 1.0},
+                "candidates": [picked],
+                "selected": {"id": 3, "r": 4, "u": 1, "wpb": 4, "median_ms": 0.5},
+            },
+            {
+                "op": "q4_matvec", "site": "ffn_down", "m": 1536, "k": 8960,
+                "baseline": {"id": -1, "r": 4, "u": 1, "wpb": 2, "median_ms": 2.0},
+                "candidates": [picked],
+                "selected": {"id": -1, "r": 4, "u": 1, "wpb": 2, "median_ms": 2.0},
+            },
+            {
+                "op": "q4_gate_up_swiglu", "site": "ffn_gate_up", "m": 8960, "k": 1536,
+                "baseline": {"id": -1, "r": 4, "u": 1, "wpb": 8, "median_ms": 3.0},
+                "candidates": [picked],
+                "selected": {"id": 5, "r": 4, "u": 2, "wpb": 8, "median_ms": 2.5},
+            },
+        ],
+    }
+    e2e = {"pass": True, "tokens_match": True, "logits_max_abs": 0.0, "logits_exact": True}
+    ident2 = json.loads(json.dumps(ident))
+    ident2["kernel_set"] = {"sha256": kernel_set_sha256()}
+    man2 = build_manifest(fake, 4, ident2, "Tesla T4", "sm_75", [1, 2, 3], 64, kernels, e2e)
+    assert json.loads(json.dumps(man2)) == man2
+    assert manifest_identity_matches(man2, ident2)
+    assert man2["selected"]["kernels"]["attn_output"]["r"] == 4
+    assert man2["kernels"]["buckets"][2]["selected"]["u"] == 2
+    assert man2["kernel_set"]["sha256"] == kernel_set_sha256()
+    stale2 = json.loads(json.dumps(ident2))
+    stale2["kernel_set"]["sha256"] = "0" * 64
+    assert not manifest_identity_matches(man2, stale2)
+
+    assert LevModelDesc.sched.offset > LevModelDesc.v_cache.offset
+    assert [f[0] for f in LevKernelSched._fields_] == [
+        "matvec_wo_cand",
+        "matvec_wo_wpb",
+        "matvec_down_cand",
+        "matvec_down_wpb",
+        "gate_up_cand",
+    ]
+    for sym in (
+        "LevKernelSched",
+        "dp4a_rows_ru",
+        "dp4a_gate_up_swiglu_quant_ru",
+        "lev_q4_matvec_run",
+        "lev_q4_matvec_bench",
+        "lev_gate_up_run",
+        "lev_gate_up_bench",
+        "lev_cand_id",
+    ):
+        assert sym in CUDA_SRC, f"embedded CUDA source is missing {sym}"
+    import re as _re2
+
+    assert len(_re2.findall(r"LEV_DISPATCH_MATVEC\(\d+, \d+\)", CUDA_SRC)) == 12
+    assert len(_re2.findall(r"LEV_DISPATCH_GATE_UP\(\d+, \d+\)", CUDA_SRC)) == 12
+    print("  [ok] Cycle 2 kernel candidates: bounded set, bit-exact gate, selection, manifest")
+
+    # 4d. Cycle 2 kernel qualification flow on a fake lib: the bad candidate is
+    # rejected by the gate, the baseline is timed, and the fastest survivor is
+    # selected per bucket without touching the GPU.
+    class _FakeQualLayer:
+        wo_pw, wo_sc = 101, 102
+        wdown_pw, wdown_sc = 103, 104
+        wgate_pw, wgate_sc = 105, 106
+        wup_pw, wup_sc = 107, 108
+
+    class _FakeQualLib:
+        def __init__(self, runner: Any, bad_matvec_id: int, bad_gate_up_id: int) -> None:
+            self.r = runner
+            self.bad_matvec_id = bad_matvec_id
+            self.bad_gate_up_id = bad_gate_up_id
+            self.run_calls: List[Tuple[str, int]] = []
+
+        def lev_cuda_memset(self, ptr: int, value: int, nbytes: int) -> int:
+            self.r.mem[int(ptr)][:] = 0
+            return 0
+
+        def lev_q4_matvec_run(self, cand, wpb, pw, sc, qxe, qxo, sx, sumq, bias,
+                              y, m, k, add_to_y, f16) -> int:
+            self.run_calls.append(("matvec", int(cand)))
+            arr = self.r.mem[int(y)].view(np.float32)
+            arr[:] = 1.0 if int(cand) == self.bad_matvec_id else 0.0
+            return 0
+
+        def lev_q4_matvec_bench(self, cand, wpb, pw, sc, qxe, qxo, sx, sumq, bias,
+                                y, m, k, add_to_y, f16, reps, out_ms) -> int:
+            per_launch = 2.0 if int(cand) < 0 else (
+                9.0 if int(cand) == self.bad_matvec_id else 1.0
+            )
+            out_ms[0] = per_launch * reps
+            return 0
+
+        def lev_gate_up_run(self, cand, wg_pw, wg_sc, wu_pw, wu_sc, qxe, qxo,
+                            sx, sumq, qxe_o, qxo_o, sx_o, sumq_o, I, D, f16) -> int:
+            self.run_calls.append(("gate_up", int(cand)))
+            val = 1 if int(cand) == self.bad_gate_up_id else 0
+            self.r.mem[int(qxe_o)].view(np.int32)[:] = val
+            self.r.mem[int(qxo_o)].view(np.int32)[:] = val
+            self.r.mem[int(sx_o)].view(np.float32)[:] = float(val)
+            self.r.mem[int(sumq_o)].view(np.int32)[:] = val
+            return 0
+
+        def lev_gate_up_bench(self, cand, wg_pw, wg_sc, wu_pw, wu_sc, qxe, qxo,
+                              sx, sumq, qxe_o, qxo_o, sx_o, sumq_o, I, D, f16,
+                              reps, out_ms) -> int:
+            per_launch = 2.0 if int(cand) < 0 else (
+                9.0 if int(cand) == self.bad_gate_up_id else 1.0
+            )
+            out_ms[0] = per_launch * reps
+            return 0
+
+    class _FakeQualRunner:
+        def __init__(self) -> None:
+            self.hidden_size = 64
+            self.intermediate_size = 128
+            self.n_heads = 4
+            self.head_dim = 16
+            self.scales_f16 = True
+            self.layers_arr = [_FakeQualLayer()]
+            self.mem: Dict[int, np.ndarray] = {}
+            self._next = 1
+            self.lib = _FakeQualLib(self, bad_matvec_id=0, bad_gate_up_id=1)
+
+        def _malloc(self, nbytes: int) -> int:
+            ptr = self._next
+            self._next += 1
+            self.mem[ptr] = np.zeros(nbytes, dtype=np.uint8)
+            return ptr
+
+        def _upload(self, arr: np.ndarray) -> int:
+            ptr = self._next
+            self._next += 1
+            self.mem[ptr] = np.ascontiguousarray(arr).view(np.uint8).copy()
+            return ptr
+
+        def _download(self, ptr: int, nbytes: int, dtype: Any = np.uint8) -> np.ndarray:
+            raw = self.mem[int(ptr)]
+            out = np.empty(nbytes // np.dtype(dtype).itemsize, dtype=dtype)
+            out.view(np.uint8).reshape(-1)[:nbytes] = raw[:nbytes]
+            return out
+
+    fake_q = _FakeQualRunner()
+    kernels_q = qualify_kernels(fake_q, reps=2, inner=10)
+    assert json.loads(json.dumps(kernels_q)) == kernels_q
+    assert len(kernels_q["buckets"]) == 3
+    for b in kernels_q["buckets"]:
+        bad_id = 0 if b["op"] == "q4_matvec" else 1
+        bad = next(c for c in b["candidates"] if c["id"] == bad_id)
+        assert not bad["gate"]["pass"], bad
+        assert bad["median_ms"] is None
+        assert b["selected"]["id"] != bad_id
+        assert abs(b["selected"]["median_ms"] - 1.0) < 1e-12
+        assert b["baseline"]["median_ms"] == 2.0
+    assert ("matvec", -1) in fake_q.lib.run_calls
+    assert ("gate_up", -1) in fake_q.lib.run_calls
+    print("  [ok] Cycle 2 kernel qualification flow on a fake lib (gate, timing, selection)")
+
     # 5. Fake-runner qualification flow: session K switching and gate plumbing
     class _FakeReader:
         meta: Dict[str, Any] = {}
@@ -3245,10 +2222,27 @@ def main() -> int:
         default=os.environ.get("LEV_K_CANDIDATES", "1,2,4,8"),
         help="Comma-separated bounded K candidates",
     )
+    ap.add_argument(
+        "--no-kernel-qualify", action="store_true",
+        default=os.environ.get("LEV_NO_KERNEL_QUALIFY") == "1",
+        help="Skip the per-shape kernel candidate qualification",
+    )
+    ap.add_argument(
+        "--kernel-reps", type=int,
+        default=int(os.environ.get("LEV_KERNEL_REPS", "3")),
+        help="Timed repetitions per kernel candidate",
+    )
+    ap.add_argument(
+        "--kernel-inner", type=int,
+        default=int(os.environ.get("LEV_KERNEL_INNER", "20")),
+        help="Back-to-back launches per timed kernel sample",
+    )
     args = ap.parse_known_args()[0]
 
     if args.selftest:
         return run_selftest()
+    if args.kernel_reps < 1 or args.kernel_inner < 1:
+        raise SystemExit("--kernel-reps and --kernel-inner must be >= 1")
 
     k_candidates = tuple(int(x) for x in args.k_candidates.split(",") if x.strip())
     if not k_candidates or any(k < 1 or k > LEV_MAX_STEPS for k in k_candidates):
@@ -3303,19 +2297,25 @@ def main() -> int:
             "cuda_sha256": hashlib.sha256(CUDA_SRC.encode("utf-8")).hexdigest(),
         },
         "device": {"name": gpu_name, "arch": arch},
+        "kernel_set": {"sha256": kernel_set_sha256()},
     }
     manifest_path = Path(args.manifest)
 
-    # Reuse a matching sealed manifest; otherwise qualify the bounded K set.
+    # Reuse a matching sealed manifest; otherwise qualify the bounded kernel
+    # candidates and the bounded K set.
     manifest = None
     if not args.no_qualify and not args.requalify and manifest_path.exists():
         try:
             loaded = json.loads(manifest_path.read_text())
-            if manifest_identity_matches(loaded, identity):
+            has_kernel_buckets = bool((loaded.get("kernels") or {}).get("buckets"))
+            if manifest_identity_matches(loaded, identity) and (
+                args.no_kernel_qualify or has_kernel_buckets
+            ):
                 manifest = loaded
                 print(
                     f"[qualify] reusing manifest {manifest_path} "
-                    f"(selected K={manifest['selected']['k']})",
+                    f"(selected K={manifest['selected']['k']}, "
+                    f"{len((manifest.get('kernels') or {}).get('buckets', []))} kernel buckets)",
                     flush=True,
                 )
             else:
@@ -3324,21 +2324,61 @@ def main() -> int:
             print(f"[qualify] could not read manifest ({exc}); requalifying", flush=True)
 
     records: List[Dict[str, Any]] = []
+    kernels: Optional[Dict[str, Any]] = None
+    kernel_e2e: Optional[Dict[str, Any]] = None
     if args.steps is not None:
         selected_k = int(args.steps)
+        if (
+            manifest is not None
+            and (manifest.get("kernels") or {}).get("buckets")
+            and (manifest.get("kernel_end_to_end") or {}).get("pass")
+        ):
+            kernels = manifest["kernels"]
+            kernel_e2e = manifest.get("kernel_end_to_end")
+            apply_kernel_sched(runner, kernels)
         print(f"[qualify] forced K={selected_k}", flush=True)
     elif manifest is not None:
         selected_k = int(manifest["selected"]["k"])
         records = manifest["candidates"]
+        e2e = manifest.get("kernel_end_to_end") or {}
+        if (manifest.get("kernels") or {}).get("buckets") and e2e.get("pass"):
+            kernels = manifest["kernels"]
+            kernel_e2e = e2e
+            apply_kernel_sched(runner, kernels)
+        elif (manifest.get("kernels") or {}).get("buckets"):
+            print(
+                "[kernel] sealed kernel schedule did not pass the end-to-end "
+                "gate; using the current kernels",
+                flush=True,
+            )
     elif args.no_qualify:
         selected_k = 1
     else:
+        if not args.no_kernel_qualify:
+            kernels = qualify_kernels(runner, args.kernel_reps, args.kernel_inner)
+            kernel_e2e = end_to_end_kernel_gate(
+                runner, kernels, prompt_tokens,
+                n_tokens=max(1, min(8, args.qualify_tokens)),
+            )
+            print(
+                f"[kernel] end-to-end gate: "
+                f"{'pass' if kernel_e2e['pass'] else 'FAIL'} "
+                f"(tokens_match={kernel_e2e['tokens_match']}, "
+                f"logits_max_abs={kernel_e2e['logits_max_abs']})",
+                flush=True,
+            )
+            if not kernel_e2e["pass"]:
+                print(
+                    "[kernel] end-to-end gate failed; reverting to the current kernels",
+                    flush=True,
+                )
         records = qualify_steps(
             runner, prompt_tokens, args.qualify_tokens, k_candidates, args.qualify_reps
         )
         selected_k = select_k(records)
         manifest = build_manifest(
-            records, selected_k, identity, gpu_name, arch, prompt_tokens, args.qualify_tokens
+            records, selected_k, identity, gpu_name, arch, prompt_tokens,
+            args.qualify_tokens, kernels, kernel_e2e,
         )
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_path.write_text(json.dumps(manifest, indent=2))
@@ -3346,6 +2386,25 @@ def main() -> int:
         print(json.dumps(manifest, indent=2), flush=True)
         print("MANIFEST_JSON_END", flush=True)
         print(f"[qualify] manifest -> {manifest_path}", flush=True)
+
+    if kernels:
+        for b in kernels.get("buckets", []):
+            sel = b["selected"]
+            base = b["baseline"]
+            print(
+                f"[kernel] {b['op']} ({b['m']}x{b['k']}, {b['site']}): "
+                f"R={sel['r']} U={sel['u']} WPB={sel['wpb']} "
+                f"median {sel['median_ms'] * 1e3:.1f} us "
+                f"(baseline {base['median_ms'] * 1e3:.1f} us)",
+                flush=True,
+            )
+    if kernel_e2e:
+        print(
+            f"[kernel] end-to-end: {'pass' if kernel_e2e['pass'] else 'FAIL'} "
+            f"tokens_match={kernel_e2e['tokens_match']} "
+            f"logits_max_abs={kernel_e2e['logits_max_abs']}",
+            flush=True,
+        )
 
     base_rec = next((r for r in records if r["k"] == 1), None)
     sel_rec = next((r for r in records if r["k"] == selected_k), None)
@@ -3366,9 +2425,9 @@ def main() -> int:
     assert len(prompt_tokens) + n_final <= args.max_seq
 
     # Prefill, then warm the selected K-step graph (capture) and restore the
-    # prompt state before the timed run.
-    if runner.steps_per_launch != selected_k:
-        runner.create_session(selected_k)
+    # prompt state before the timed run. The session is always recreated so the
+    # selected kernel schedule (LevModelDesc.sched) is baked into the graph.
+    runner.create_session(selected_k)
     next_tok, pos = prefill(runner, prompt_tokens)
     first_logits = runner.read_logits()
     print(

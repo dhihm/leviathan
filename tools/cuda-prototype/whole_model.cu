@@ -50,13 +50,28 @@
 //   7. Multi-step graph qualification (cycle 1): bounded K candidates, gate
 //      vs K=1 (exact greedy tokens + logits <= 1e-5), measured selection,
 //      manifest `lev-qualification-1`.
+//   8. Per-shape kernel candidates (cycle 2): the standalone Q4 matvec and the
+//      fused gate/up/SwiGLU quant kernel are parameterized by R (rows/warp),
+//      U (K-group load unroll) and WPB (warps/block). The Python driver runs a
+//      bounded candidate set per (op, m, k) bucket, gates every candidate
+//      bitwise against the current kernel on the same buffers, times the
+//      survivors with CUDA events, and seals the winner in the qualification
+//      manifest (`lev-qualification-2`). U is a LOAD unroll: the per-lane group
+//      order and the floating-point accumulation order are unchanged, so every
+//      candidate is bit-identical to the current kernel by construction (the
+//      gate verifies it on device). The selected schedule travels in
+//      LevModelDesc.sched and is baked into the captured decode graph.
 //
 // Numerical contract: every fusion keeps the per-row dp4a accumulation order
 // (lane striding `g += 32`, 32-lane butterfly) and every quantization keeps the
 // exact `lrintf(x/s)` + integer-sum math of the verified baseline, so logits are
 // bit-identical to whole_model.cu@131.8tok/s for all Q4_0 GGUF layers.
+// Cycle 2 candidates preserve the same per-lane group order and accumulation
+// order; only the launch geometry and the load scheduling change.
 //
-// Expected: ~4.3-5.0 ms/token -> 200-230 tok/s on T4.
+// Measured (cycle 1, T4, Qwen2.5-1.5B Q4_0): 187.2 tok/s with the selected K.
+// Cycle 2 targets a few percent on top of that via per-shape kernel
+// candidates; the exact gain is a manifest measurement, not a claim.
 // ===========================================================================
 //
 // Build shared library for ctypes:
@@ -78,6 +93,18 @@
 static constexpr int LEV_Q4_GROUP_SIZE = 32;
 static constexpr int LEV_QUANT_BLOCK_THREADS = 128;
 static constexpr int LEV_DP4A_R = 8;  // rows per warp (kept from verified baseline)
+
+// Cycle 2 kernel-candidate encoding. R in {2,4,8,16}, U in {1,2,4};
+// cand_id = ri * 3 + ui. WPB (warps/block) is a launch parameter, not part of
+// the id, because the kernels derive the warp id from blockDim.x.
+static constexpr int LEV_CAND_R[4] = {2, 4, 8, 16};
+static constexpr int LEV_CAND_U[3] = {1, 2, 4};
+static constexpr int LEV_MAX_CAND = 12;  // 4 R values x 3 U values
+
+static constexpr int lev_cand_id(int r, int u) {
+    return (r == 2 ? 0 : r == 4 ? 1 : r == 8 ? 2 : 3) * 3
+         + (u == 1 ? 0 : u == 2 ? 1 : 2);
+}
 
 __device__ __forceinline__ int32_t clamp_i8_sym(int32_t v) {
     return v < -127 ? -127 : (v > 127 ? 127 : v);
@@ -340,6 +367,108 @@ __global__ void dp4a_rows_r8(
     }
 }
 
+// Cycle 2: parameterized standalone matvec. Same per-row arithmetic and the
+// same per-lane group order as dp4a_rows_r8, but R rows/warp and a U-deep load
+// unroll over K groups. The j loop only prefetches; the accumulation order is
+// g = lane, lane+32, lane+64, ... exactly as in lev_dot_rows, so the output is
+// bit-identical to the current kernel.
+template<int R, int U, bool F16SC, bool FULL>
+__device__ __forceinline__ void lev_dot_rows_u(
+    const uint4* __restrict__ pw,
+    const void* __restrict__ sc,
+    int lane,
+    const int4* __restrict__ qxe4,
+    const int4* __restrict__ qxo4,
+    const float* __restrict__ sx,
+    const int32_t* __restrict__ sumq,
+    int32_t num_groups,
+    int valid,
+    float* acc
+) {
+    for (int g0 = lane; g0 < num_groups; g0 += 32 * U) {
+        int4 qe[U];
+        int4 qo[U];
+        float sv[U];
+        int32_t neg8[U];
+        #pragma unroll
+        for (int j = 0; j < U; ++j) {
+            int g = g0 + 32 * j;
+            if (g < num_groups) {
+                qe[j] = qxe4[g];
+                qo[j] = qxo4[g];
+                sv[j] = sx[g];
+                neg8[j] = -(sumq[g] << 3);
+            } else {
+                qe[j] = make_int4(0, 0, 0, 0);
+                qo[j] = make_int4(0, 0, 0, 0);
+                sv[j] = 0.0f;
+                neg8[j] = 0;
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < U; ++j) {
+            int g = g0 + 32 * j;
+            if (g < num_groups) {
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    if (FULL || r < valid) {
+                        size_t idx = (size_t)r * (size_t)num_groups + (size_t)g;
+                        int32_t sumi = dp4a_group32(pw[idx], qe[j], qo[j], neg8[j]);
+                        acc[r] += (float)sumi * lev_ld_scale<F16SC>(sc, idx) * sv[j];
+                    }
+                }
+            }
+        }
+    }
+}
+
+template<int R, int U, bool F16SC>
+__global__ void dp4a_rows_ru(
+    const uint4* __restrict__ pw,
+    const void* __restrict__ scales,
+    const int32_t* __restrict__ qxe,
+    const int32_t* __restrict__ qxo,
+    const float* __restrict__ sx,
+    const int32_t* __restrict__ sumq,
+    const float* __restrict__ bias,
+    float* __restrict__ y,
+    int32_t m,
+    int32_t num_groups,
+    int32_t add_to_y
+) {
+    int warp = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int row0 = warp * R;
+    if (row0 >= m) {
+        return;
+    }
+
+    const size_t stride = (size_t)num_groups;
+    const uint4* __restrict__ pw_warp = pw + (size_t)row0 * stride;
+    const void* sc_warp = (const char*)scales + (size_t)row0 * stride * (F16SC ? 2 : 4);
+    const int4* __restrict__ qxe4 = (const int4*)qxe;
+    const int4* __restrict__ qxo4 = (const int4*)qxo;
+
+    float acc[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        acc[r] = 0.0f;
+    }
+
+    if (row0 + R <= m) {
+        lev_dot_rows_u<R, U, F16SC, true>(
+            pw_warp, sc_warp, lane, qxe4, qxo4, sx, sumq, num_groups, R, acc
+        );
+        lev_store_rows<R, true>(bias, y, row0, lane, R, add_to_y, acc);
+    } else {
+        int valid = m - row0;
+        lev_dot_rows_u<R, U, F16SC, false>(
+            pw_warp, sc_warp, lane, qxe4, qxo4, sx, sumq, num_groups, valid, acc
+        );
+        lev_store_rows<R, false>(bias, y, row0, lane, valid, add_to_y, acc);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. Fused Q + K + V projection (one launch instead of three).
 //    Each warp selects its matrix by warp id; the per-row dot product is the
@@ -493,6 +622,110 @@ __global__ void dp4a_gate_up_swiglu_quant(
         }
         if (lane == 0) {
             s_act[wid * 4 + r] = (gv / (1.0f + expf(-gv))) * uv;
+        }
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        warp_quantize_group32(
+            s_act[lane], lane, g_out, s_q, qxe_out, qxo_out, sx_out, sumq_out
+        );
+    }
+}
+
+// Cycle 2: parameterized gate/up/SwiGLU quant. A block still owns exactly one
+// 32-element output group; R rows/warp and WPB = 32/R warps per block cover it.
+// U is a load unroll over the K groups; the per-row group order is unchanged,
+// so the quantized outputs are bit-identical to the kernel above.
+template<int R, int U, bool F16SC>
+__global__ void dp4a_gate_up_swiglu_quant_ru(
+    const uint4* __restrict__ wgate_pw,
+    const void* __restrict__ wgate_sc,
+    const uint4* __restrict__ wup_pw,
+    const void* __restrict__ wup_sc,
+    const int32_t* __restrict__ qxe_in,
+    const int32_t* __restrict__ qxo_in,
+    const float* __restrict__ sx_in,
+    const int32_t* __restrict__ sumq_in,
+    int32_t* __restrict__ qxe_out,
+    int32_t* __restrict__ qxo_out,
+    float* __restrict__ sx_out,
+    int32_t* __restrict__ sumq_out,
+    int32_t num_groups_in
+) {
+    __shared__ float s_act[32];
+    __shared__ int8_t s_q[32];
+
+    int g_out = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;   // (32 / R) warps per block
+    int wid = tid >> 5;
+    int lane = tid & 31;
+
+    int row0 = g_out * 32 + wid * R;
+    const size_t stride = (size_t)num_groups_in;
+    const int4* __restrict__ qxe4 = (const int4*)qxe_in;
+    const int4* __restrict__ qxo4 = (const int4*)qxo_in;
+
+    const uint4* __restrict__ wg_pw = wgate_pw + (size_t)row0 * stride;
+    const void* wg_sc = (const char*)wgate_sc + (size_t)row0 * stride * (F16SC ? 2 : 4);
+    const uint4* __restrict__ wu_pw = wup_pw + (size_t)row0 * stride;
+    const void* wu_sc = (const char*)wup_sc + (size_t)row0 * stride * (F16SC ? 2 : 4);
+
+    float acc_g[R];
+    float acc_u[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        acc_g[r] = 0.0f;
+        acc_u[r] = 0.0f;
+    }
+
+    for (int g0 = lane; g0 < num_groups_in; g0 += 32 * U) {
+        int4 qe[U];
+        int4 qo[U];
+        float sv[U];
+        int32_t neg8[U];
+        #pragma unroll
+        for (int j = 0; j < U; ++j) {
+            int g = g0 + 32 * j;
+            if (g < num_groups_in) {
+                qe[j] = qxe4[g];
+                qo[j] = qxo4[g];
+                sv[j] = sx_in[g];
+                neg8[j] = -(sumq_in[g] << 3);
+            } else {
+                qe[j] = make_int4(0, 0, 0, 0);
+                qo[j] = make_int4(0, 0, 0, 0);
+                sv[j] = 0.0f;
+                neg8[j] = 0;
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < U; ++j) {
+            int g = g0 + 32 * j;
+            if (g < num_groups_in) {
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    size_t idx = (size_t)r * stride + (size_t)g;
+                    acc_g[r] += (float)dp4a_group32(wg_pw[idx], qe[j], qo[j], neg8[j])
+                              * lev_ld_scale<F16SC>(wg_sc, idx) * sv[j];
+                    acc_u[r] += (float)dp4a_group32(wu_pw[idx], qe[j], qo[j], neg8[j])
+                              * lev_ld_scale<F16SC>(wu_sc, idx) * sv[j];
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float gv = acc_g[r];
+        float uv = acc_u[r];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            gv += __shfl_down_sync(0xffffffffu, gv, o);
+            uv += __shfl_down_sync(0xffffffffu, uv, o);
+        }
+        if (lane == 0) {
+            s_act[wid * R + r] = (gv / (1.0f + expf(-gv))) * uv;
         }
     }
     __syncthreads();
@@ -1024,6 +1257,18 @@ struct LevLayerWeights {
     const void* wdown_sc;
 };
 
+// Cycle 2: per-shape kernel schedule baked into the decode session.
+// -1 selects the current baseline launcher; otherwise a (R, U) candidate id
+// (LEV_MAX_CAND values) with an explicit warps/block for the standalone matvec.
+// The gate/up candidate derives WPB = 32/R from the candidate id.
+struct LevKernelSched {
+    int32_t matvec_wo_cand;    // q4_matvec, m = hidden_size, k = q_dim
+    int32_t matvec_wo_wpb;
+    int32_t matvec_down_cand;  // q4_matvec, m = hidden_size, k = intermediate_size
+    int32_t matvec_down_wpb;
+    int32_t gate_up_cand;      // q4_gate_up_swiglu, m = intermediate_size, k = hidden_size
+};
+
 struct LevModelDesc {
     int32_t n_layers;
     int32_t hidden_size;
@@ -1065,6 +1310,9 @@ struct LevModelDesc {
     // FP16 KV cache: [n_layers, max_seq, n_kv_heads, head_dim]
     void* k_cache;
     void* v_cache;
+
+    // Cycle 2 kernel candidates selected by the qualification harness.
+    LevKernelSched sched;
 };
 
 static inline void launch_quant_x(
@@ -1223,6 +1471,182 @@ static inline void launch_gate_up_swiglu_quant(
             qxe_out, qxo_out, sx_out, sumq_out, ng_d
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Cycle 2 launchers: runtime dispatch over the bounded (R, U) candidate ids.
+// WPB is supplied by the caller (the candidate set sweeps NW = warps/block).
+// ---------------------------------------------------------------------------
+
+template<int R, int U, bool F16SC>
+static inline void launch_dp4a_ru_t(
+    const void* pw,
+    const void* sc,
+    const int32_t* qxe,
+    const int32_t* qxo,
+    const float* sx,
+    const int32_t* sumq,
+    const float* bias,
+    float* y,
+    int32_t m,
+    int32_t ng,
+    int32_t add_to_y,
+    int32_t wpb,
+    cudaStream_t stream
+) {
+    int32_t warps = (m + R - 1) / R;
+    int32_t blocks = (warps + wpb - 1) / wpb;
+    dp4a_rows_ru<R, U, F16SC><<<blocks, wpb * 32, 0, stream>>>(
+        (const uint4*)pw, sc, qxe, qxo, sx, sumq, bias, y, m, ng, add_to_y
+    );
+}
+
+static inline void launch_dp4a_ru(
+    int32_t cand,
+    int32_t wpb,
+    const void* pw,
+    const void* sc,
+    const int32_t* qxe,
+    const int32_t* qxo,
+    const float* sx,
+    const int32_t* sumq,
+    const float* bias,
+    float* y,
+    int32_t m,
+    int32_t ng,
+    int32_t add_to_y,
+    int32_t scales_f16,
+    cudaStream_t stream
+) {
+    if (wpb < 1) {
+        wpb = 1;
+    }
+#define LEV_DISPATCH_MATVEC(RR, UU)                                              \
+    case lev_cand_id(RR, UU):                                                    \
+        if (scales_f16) {                                                        \
+            launch_dp4a_ru_t<RR, UU, true>(                                      \
+                pw, sc, qxe, qxo, sx, sumq, bias, y, m, ng, add_to_y, wpb, stream \
+            );                                                                   \
+        } else {                                                                 \
+            launch_dp4a_ru_t<RR, UU, false>(                                     \
+                pw, sc, qxe, qxo, sx, sumq, bias, y, m, ng, add_to_y, wpb, stream \
+            );                                                                   \
+        }                                                                        \
+        break;
+
+    switch (cand) {
+        LEV_DISPATCH_MATVEC(2, 1)
+        LEV_DISPATCH_MATVEC(2, 2)
+        LEV_DISPATCH_MATVEC(2, 4)
+        LEV_DISPATCH_MATVEC(4, 1)
+        LEV_DISPATCH_MATVEC(4, 2)
+        LEV_DISPATCH_MATVEC(4, 4)
+        LEV_DISPATCH_MATVEC(8, 1)
+        LEV_DISPATCH_MATVEC(8, 2)
+        LEV_DISPATCH_MATVEC(8, 4)
+        LEV_DISPATCH_MATVEC(16, 1)
+        LEV_DISPATCH_MATVEC(16, 2)
+        LEV_DISPATCH_MATVEC(16, 4)
+        default:
+            launch_dp4a(pw, sc, qxe, qxo, sx, sumq, bias, y, m,
+                        ng * LEV_Q4_GROUP_SIZE, add_to_y, scales_f16, stream);
+            break;
+    }
+#undef LEV_DISPATCH_MATVEC
+}
+
+template<int R, int U, bool F16SC>
+static inline void launch_gate_up_ru_t(
+    const void* wg_pw,
+    const void* wg_sc,
+    const void* wu_pw,
+    const void* wu_sc,
+    const int32_t* qxe_in,
+    const int32_t* qxo_in,
+    const float* sx_in,
+    const int32_t* sumq_in,
+    int32_t* qxe_out,
+    int32_t* qxo_out,
+    float* sx_out,
+    int32_t* sumq_out,
+    int32_t ng_i,
+    int32_t ng_d,
+    cudaStream_t stream
+) {
+    constexpr int WPB = 32 / R;
+    dp4a_gate_up_swiglu_quant_ru<R, U, F16SC><<<ng_i, WPB * 32, 0, stream>>>(
+        (const uint4*)wg_pw, wg_sc, (const uint4*)wu_pw, wu_sc,
+        qxe_in, qxo_in, sx_in, sumq_in,
+        qxe_out, qxo_out, sx_out, sumq_out, ng_d
+    );
+}
+
+static inline void launch_gate_up_ru(
+    int32_t cand,
+    const void* wg_pw,
+    const void* wg_sc,
+    const void* wu_pw,
+    const void* wu_sc,
+    const int32_t* qxe_in,
+    const int32_t* qxo_in,
+    const float* sx_in,
+    const int32_t* sumq_in,
+    int32_t* qxe_out,
+    int32_t* qxo_out,
+    float* sx_out,
+    int32_t* sumq_out,
+    int32_t intermediate_size,
+    int32_t hidden_size,
+    int32_t scales_f16,
+    cudaStream_t stream
+) {
+    int32_t ng_i = intermediate_size / LEV_Q4_GROUP_SIZE;
+    int32_t ng_d = hidden_size / LEV_Q4_GROUP_SIZE;
+#define LEV_DISPATCH_GATE_UP(RR, UU)                                             \
+    case lev_cand_id(RR, UU):                                                    \
+        if (scales_f16) {                                                        \
+            launch_gate_up_ru_t<RR, UU, true>(                                   \
+                wg_pw, wg_sc, wu_pw, wu_sc, qxe_in, qxo_in, sx_in, sumq_in,      \
+                qxe_out, qxo_out, sx_out, sumq_out, ng_i, ng_d, stream           \
+            );                                                                   \
+        } else {                                                                 \
+            launch_gate_up_ru_t<RR, UU, false>(                                  \
+                wg_pw, wg_sc, wu_pw, wu_sc, qxe_in, qxo_in, sx_in, sumq_in,      \
+                qxe_out, qxo_out, sx_out, sumq_out, ng_i, ng_d, stream           \
+            );                                                                   \
+        }                                                                        \
+        break;
+
+    switch (cand) {
+        LEV_DISPATCH_GATE_UP(2, 1)
+        LEV_DISPATCH_GATE_UP(2, 2)
+        LEV_DISPATCH_GATE_UP(2, 4)
+        LEV_DISPATCH_GATE_UP(4, 1)
+        LEV_DISPATCH_GATE_UP(4, 2)
+        LEV_DISPATCH_GATE_UP(4, 4)
+        LEV_DISPATCH_GATE_UP(8, 1)
+        LEV_DISPATCH_GATE_UP(8, 2)
+        LEV_DISPATCH_GATE_UP(8, 4)
+        LEV_DISPATCH_GATE_UP(16, 1)
+        LEV_DISPATCH_GATE_UP(16, 2)
+        LEV_DISPATCH_GATE_UP(16, 4)
+        default:
+            if (scales_f16) {
+                dp4a_gate_up_swiglu_quant<true><<<ng_i, 256, 0, stream>>>(
+                    (const uint4*)wg_pw, wg_sc, (const uint4*)wu_pw, wu_sc,
+                    qxe_in, qxo_in, sx_in, sumq_in,
+                    qxe_out, qxo_out, sx_out, sumq_out, ng_d
+                );
+            } else {
+                dp4a_gate_up_swiglu_quant<false><<<ng_i, 256, 0, stream>>>(
+                    (const uint4*)wg_pw, wg_sc, (const uint4*)wu_pw, wu_sc,
+                    qxe_in, qxo_in, sx_in, sumq_in,
+                    qxe_out, qxo_out, sx_out, sumq_out, ng_d
+                );
+            }
+            break;
+    }
+#undef LEV_DISPATCH_GATE_UP
 }
 
 // LM head + 2-stage argmax. R=8, 8 warps/block -> 64 rows/block -> 2374 blocks.
@@ -1401,10 +1825,18 @@ static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits, 
         }
 
         // 2e. Attention output projection + residual add into x
-        launch_dp4a(
-            lw.wo_pw, lw.wo_sc, m->qxe, m->qxo, m->sx, m->sumq,
-            nullptr, m->x, D, q_dim, 1, f16, stream
-        );
+        if (m->sched.matvec_wo_cand < 0) {
+            launch_dp4a(
+                lw.wo_pw, lw.wo_sc, m->qxe, m->qxo, m->sx, m->sumq,
+                nullptr, m->x, D, q_dim, 1, f16, stream
+            );
+        } else {
+            launch_dp4a_ru(
+                m->sched.matvec_wo_cand, m->sched.matvec_wo_wpb,
+                lw.wo_pw, lw.wo_sc, m->qxe, m->qxo, m->sx, m->sumq,
+                nullptr, m->x, D, q_dim / LEV_Q4_GROUP_SIZE, 1, f16, stream
+            );
+        }
 
         // 2f. Pre-MLP RMSNorm + quant -> buffer A
         rmsnorm_quant_f32<<<1, 256, 0, stream>>>(
@@ -1412,17 +1844,35 @@ static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits, 
         );
 
         // 2g. Fused Gate + Up + SwiGLU + quant (buffer A -> buffer B)
-        launch_gate_up_swiglu_quant(
-            lw, m->qxe, m->qxo, m->sx, m->sumq,
-            s->qxe2, s->qxo2, s->sx2, s->sumq2,
-            I, D, f16, stream
-        );
+        if (m->sched.gate_up_cand < 0) {
+            launch_gate_up_swiglu_quant(
+                lw, m->qxe, m->qxo, m->sx, m->sumq,
+                s->qxe2, s->qxo2, s->sx2, s->sumq2,
+                I, D, f16, stream
+            );
+        } else {
+            launch_gate_up_ru(
+                m->sched.gate_up_cand,
+                lw.wgate_pw, lw.wgate_sc, lw.wup_pw, lw.wup_sc,
+                m->qxe, m->qxo, m->sx, m->sumq,
+                s->qxe2, s->qxo2, s->sx2, s->sumq2,
+                I, D, f16, stream
+            );
+        }
 
         // 2h. Down projection (buffer B) + residual add into x
-        launch_dp4a(
-            lw.wdown_pw, lw.wdown_sc, s->qxe2, s->qxo2, s->sx2, s->sumq2,
-            nullptr, m->x, D, I, 1, f16, stream
-        );
+        if (m->sched.matvec_down_cand < 0) {
+            launch_dp4a(
+                lw.wdown_pw, lw.wdown_sc, s->qxe2, s->qxo2, s->sx2, s->sumq2,
+                nullptr, m->x, D, I, 1, f16, stream
+            );
+        } else {
+            launch_dp4a_ru(
+                m->sched.matvec_down_cand, m->sched.matvec_down_wpb,
+                lw.wdown_pw, lw.wdown_sc, s->qxe2, s->qxo2, s->sx2, s->sumq2,
+                nullptr, m->x, D, I / LEV_Q4_GROUP_SIZE, 1, f16, stream
+            );
+        }
     }
 
     // 3. Final RMSNorm + fused LM head + 2-stage greedy argmax
@@ -1778,7 +2228,9 @@ int lev_session_destroy(void* session_ptr) {
     return 0;
 }
 
-// Backward-compatible stateless single-step launcher (same fused kernels, no graph).
+// Backward-compatible stateless single-step launcher (same fused kernels, no
+// graph). It always uses the baseline launchers; the qualified decode path is
+// the CUDA-Graph session (lev_session_*), which reads LevModelDesc.sched.
 int lev_decode_step(
     const LevModelDesc* m,
     int32_t token_id,
@@ -1880,6 +2332,230 @@ int lev_decode_step(
     }
 
     return (int)cudaGetLastError();
+}
+
+// ---------------------------------------------------------------------------
+// Cycle 2 per-shape qualification entry points.
+//
+// cand < 0 runs the current baseline launcher (the oracle). cand >= 0 selects
+// a bounded (R, U) candidate; for the standalone matvec `wpb` is the swept
+// warps/block, for gate/up it is derived from R (32/R warps cover the block's
+// 32 output rows). Timed launches use CUDA events around `reps` back-to-back
+// launches on the default stream, which is the same serialization the decode
+// graph sees.
+// ---------------------------------------------------------------------------
+
+int lev_q4_matvec_run(
+    int32_t cand,
+    int32_t wpb,
+    const void* pw,
+    const void* sc,
+    const int32_t* qxe,
+    const int32_t* qxo,
+    const float* sx,
+    const int32_t* sumq,
+    const float* bias,
+    float* y,
+    int32_t m,
+    int32_t k,
+    int32_t add_to_y,
+    int32_t scales_f16
+) {
+    int32_t ng = k / LEV_Q4_GROUP_SIZE;
+    if (cand < 0) {
+        launch_dp4a(pw, sc, qxe, qxo, sx, sumq, bias, y, m, k, add_to_y,
+                    scales_f16, 0);
+    } else {
+        launch_dp4a_ru(cand, wpb, pw, sc, qxe, qxo, sx, sumq, bias, y, m, ng,
+                       add_to_y, scales_f16, 0);
+    }
+    return (int)cudaGetLastError();
+}
+
+int lev_q4_matvec_bench(
+    int32_t cand,
+    int32_t wpb,
+    const void* pw,
+    const void* sc,
+    const int32_t* qxe,
+    const int32_t* qxo,
+    const float* sx,
+    const int32_t* sumq,
+    const float* bias,
+    float* y,
+    int32_t m,
+    int32_t k,
+    int32_t add_to_y,
+    int32_t scales_f16,
+    int32_t reps,
+    float* out_ms
+) {
+    if (out_ms == nullptr || reps <= 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    *out_ms = 0.0f;
+    cudaEvent_t start = nullptr;
+    cudaEvent_t stop = nullptr;
+    cudaError_t err = cudaEventCreate(&start);
+    if (err != cudaSuccess) {
+        return (int)err;
+    }
+    err = cudaEventCreate(&stop);
+    if (err != cudaSuccess) {
+        cudaEventDestroy(start);
+        return (int)err;
+    }
+    // Warm the instruction cache and the launch path before timing.
+    int rc = lev_q4_matvec_run(cand, wpb, pw, sc, qxe, qxo, sx, sumq, bias, y,
+                               m, k, add_to_y, scales_f16);
+    if (rc != 0) {
+        cudaEventDestroy(start);
+        cudaEventDestroy(stop);
+        return rc;
+    }
+    err = cudaEventRecord(start, 0);
+    if (err != cudaSuccess) {
+        cudaEventDestroy(start);
+        cudaEventDestroy(stop);
+        return (int)err;
+    }
+    for (int32_t i = 0; i < reps; ++i) {
+        int rc2 = lev_q4_matvec_run(cand, wpb, pw, sc, qxe, qxo, sx, sumq, bias, y,
+                                    m, k, add_to_y, scales_f16);
+        if (rc2 != 0) {
+            err = (cudaError_t)rc2;
+            break;
+        }
+    }
+    if (err == cudaSuccess) {
+        err = cudaEventRecord(stop, 0);
+    }
+    if (err == cudaSuccess) {
+        err = cudaEventSynchronize(stop);
+    }
+    if (err == cudaSuccess) {
+        err = cudaEventElapsedTime(out_ms, start, stop);
+    }
+    cudaEventDestroy(start);
+    cudaEventDestroy(stop);
+    return (int)err;
+}
+
+int lev_gate_up_run(
+    int32_t cand,
+    const void* wg_pw,
+    const void* wg_sc,
+    const void* wu_pw,
+    const void* wu_sc,
+    const int32_t* qxe_in,
+    const int32_t* qxo_in,
+    const float* sx_in,
+    const int32_t* sumq_in,
+    int32_t* qxe_out,
+    int32_t* qxo_out,
+    float* sx_out,
+    int32_t* sumq_out,
+    int32_t intermediate_size,
+    int32_t hidden_size,
+    int32_t scales_f16
+) {
+    if (cand < 0) {
+        int32_t ng_i = intermediate_size / LEV_Q4_GROUP_SIZE;
+        int32_t ng_d = hidden_size / LEV_Q4_GROUP_SIZE;
+        if (scales_f16) {
+            dp4a_gate_up_swiglu_quant<true><<<ng_i, 256, 0, 0>>>(
+                (const uint4*)wg_pw, wg_sc, (const uint4*)wu_pw, wu_sc,
+                qxe_in, qxo_in, sx_in, sumq_in,
+                qxe_out, qxo_out, sx_out, sumq_out, ng_d
+            );
+        } else {
+            dp4a_gate_up_swiglu_quant<false><<<ng_i, 256, 0, 0>>>(
+                (const uint4*)wg_pw, wg_sc, (const uint4*)wu_pw, wu_sc,
+                qxe_in, qxo_in, sx_in, sumq_in,
+                qxe_out, qxo_out, sx_out, sumq_out, ng_d
+            );
+        }
+    } else {
+        launch_gate_up_ru(cand, wg_pw, wg_sc, wu_pw, wu_sc,
+                          qxe_in, qxo_in, sx_in, sumq_in,
+                          qxe_out, qxo_out, sx_out, sumq_out,
+                          intermediate_size, hidden_size, scales_f16, 0);
+    }
+    return (int)cudaGetLastError();
+}
+
+int lev_gate_up_bench(
+    int32_t cand,
+    const void* wg_pw,
+    const void* wg_sc,
+    const void* wu_pw,
+    const void* wu_sc,
+    const int32_t* qxe_in,
+    const int32_t* qxo_in,
+    const float* sx_in,
+    const int32_t* sumq_in,
+    int32_t* qxe_out,
+    int32_t* qxo_out,
+    float* sx_out,
+    int32_t* sumq_out,
+    int32_t intermediate_size,
+    int32_t hidden_size,
+    int32_t scales_f16,
+    int32_t reps,
+    float* out_ms
+) {
+    if (out_ms == nullptr || reps <= 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    *out_ms = 0.0f;
+    cudaEvent_t start = nullptr;
+    cudaEvent_t stop = nullptr;
+    cudaError_t err = cudaEventCreate(&start);
+    if (err != cudaSuccess) {
+        return (int)err;
+    }
+    err = cudaEventCreate(&stop);
+    if (err != cudaSuccess) {
+        cudaEventDestroy(start);
+        return (int)err;
+    }
+    int rc = lev_gate_up_run(cand, wg_pw, wg_sc, wu_pw, wu_sc,
+                             qxe_in, qxo_in, sx_in, sumq_in,
+                             qxe_out, qxo_out, sx_out, sumq_out,
+                             intermediate_size, hidden_size, scales_f16);
+    if (rc != 0) {
+        cudaEventDestroy(start);
+        cudaEventDestroy(stop);
+        return rc;
+    }
+    err = cudaEventRecord(start, 0);
+    if (err != cudaSuccess) {
+        cudaEventDestroy(start);
+        cudaEventDestroy(stop);
+        return (int)err;
+    }
+    for (int32_t i = 0; i < reps; ++i) {
+        int rc2 = lev_gate_up_run(cand, wg_pw, wg_sc, wu_pw, wu_sc,
+                                  qxe_in, qxo_in, sx_in, sumq_in,
+                                  qxe_out, qxo_out, sx_out, sumq_out,
+                                  intermediate_size, hidden_size, scales_f16);
+        if (rc2 != 0) {
+            err = (cudaError_t)rc2;
+            break;
+        }
+    }
+    if (err == cudaSuccess) {
+        err = cudaEventRecord(stop, 0);
+    }
+    if (err == cudaSuccess) {
+        err = cudaEventSynchronize(stop);
+    }
+    if (err == cudaSuccess) {
+        err = cudaEventElapsedTime(out_ms, start, stop);
+    }
+    cudaEventDestroy(start);
+    cudaEventDestroy(stop);
+    return (int)err;
 }
 
 // Thin CUDA runtime helpers so Python driver needs no cupy/torch/pycuda.

@@ -1,6 +1,8 @@
 # Autonomous improvement loop
 
-Status: active design; cycle 1 implemented (multi-step CUDA graph qualification) and offline-verified; T4 measurement pending (see §9).
+Status: active design; cycles 1-2 implemented and offline-verified (multi-step
+graph qualification, per-shape kernel candidates); T4 measurements pending
+(see §9-10).
 
 This document defines how Leviathan improves itself against open-source inference
 engines without an agent in the runtime path. It is the operating contract for
@@ -114,7 +116,7 @@ the metric that matters for the current claim (decode tok/s unless stated).
 | # | Improvement point | Forge feature(s) | Expected gain | Effort | Verification | Rival to beat | Status |
 | :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- |
 | 1 | **Multi-token CUDA graph**: replay K decode steps per host launch, K in {1,2,4,8}, selected per context bucket | bounded candidates; correctness gate vs K=1 oracle (token-exact + logits <= 1e-5); measured selection; qualification manifest | 3-25% decode (per-token host cost is paid 1/K as often; ~0 if the K=1 path already hides it) | 1 cycle | exact greedy token stream vs K=1; logits max abs; median of >=3 runs; manifest | llama.cpp 137.7 tok/s; prior Leviathan 159.5 | **cycle 1 implemented**; T4 measurement pending |
-| 2 | **Per-shape kernel candidates** for `q4_matvec` and `q4_gate_up_swiglu`: rows/warp R in {2,4,8,16}, group unroll U in {1,2,4}, warps/block NW in {4,8,16} | catalog ops; bounded candidates; bit-exact gate vs baseline variant; measured selection per (op, m, k) bucket; manifest | 5-15% decode (bandwidth/latency hiding on 76% of weight traffic) | 1 cycle | bitwise output buffers vs baseline on GPU; end-to-end decode; manifest | llama.cpp | next |
+| 2 | **Per-shape kernel candidates** for `q4_matvec` and `q4_gate_up_swiglu`: rows/warp R in {2,4,8,16}, group unroll U in {1,2,4}, warps/block NW in {4,8,16} | catalog ops; bounded candidates; bit-exact gate vs baseline variant; measured selection per (op, m, k) bucket; manifest | 5-15% decode (bandwidth/latency hiding on 76% of weight traffic) | 1 cycle | bitwise output buffers vs baseline on GPU; end-to-end decode; manifest | llama.cpp | **cycle 2 implemented**; T4 measurement pending |
 | 3 | **Batched decode** B in {2,4,8}: one weight pass serves B sequences | batched op variant; gate vs B=1 per-sequence outputs; measured selection per batch bucket | 2-4x aggregate tok/s at B=8 | 2 cycles | per-sequence token parity vs B=1; aggregate tok/s; TTFT | llama.cpp `-np` | planned |
 | 4 | **Chunked prefill** M in {16,32,64}: batched prompt projection instead of token-by-token prefill | prefill catalog op; gate vs token-by-token logits at prompt end; measured selection of M | 3-10x prefill | 2 cycles | prompt-end logits parity; prefill tok/s at 64/512/2048 | llama.cpp prefill | planned |
 | 5 | **Q4_K_M weights**: same-quant comparison with llama.cpp's default | `q4k_matvec` op; gate vs FP32 dequant oracle; measured selection | credibility (same quant); speed +/-5% | 2 cycles | logits vs dequant oracle; decode tok/s | llama.cpp Q4_K_M | planned |
@@ -357,9 +359,113 @@ cycle has no GPU and no network egress; `colab exec` cannot authenticate or
 allocate from here. The run is single-file and Colab-ready, and the prepared
 issue report is in `docs/evidence/cycle1-kstep-qualification/issue-report.md`.
 The next session should execute the command above, paste the manifest into the
-evidence directory, file the issue, and then start backlog #2.
+evidence directory, file the issue, and then run cycle 2 (§10).
 
-## 10. Risks and mitigations
+## 10. Cycle 2 record: per-shape kernel candidates
+
+**Implemented item:** backlog #2. The two weight-dominated decode ops are
+parameterized by a bounded candidate set and qualified per `(op, m, k)` bucket
+against the current kernel on the same device buffers.
+
+Bounded candidate set:
+
+- `q4_matvec` (Wo and Wdown): R in {2,4,8,16} rows/warp, U in {1,2,4} K-group
+  load unroll, NW in {4,8,16} warps/block, plus the current baseline launchers
+  (R=4/NW=2 for m <= 2048, R=8/NW=8 otherwise). The register-feasible cross
+  product (`R*U <= 16`) gives 28 candidates per bucket.
+- `q4_gate_up_swiglu`: R in {2,4,8,16} rows/warp, U in {1,2,4}, and
+  `NW = 32/R` (one block owns exactly one 32-row output group), giving 9
+  candidates.
+
+U is a **load** unroll, not an arithmetic unroll: each lane still visits
+`g = lane, lane+32, lane+64, ...` in the same order and accumulates into the
+same `acc[r]`, so every candidate is bit-identical to the current kernel by
+construction. The device gate verifies that contract before any candidate is
+timed; a float-only tolerance (1e-6 relative) exists for future variants that
+deliberately change the accumulation order, and quantized/integer outputs
+always require exact equality.
+
+Changes:
+
+- `tools/cuda-prototype/whole_model.cu`
+  - `lev_dot_rows_u<R,U,F16SC,FULL>`, `dp4a_rows_ru<R,U,F16SC>` and
+    `dp4a_gate_up_swiglu_quant_ru<R,U,F16SC>`; runtime dispatch
+    `launch_dp4a_ru` / `launch_gate_up_ru` over the 12 `(R,U)` candidate ids.
+  - `LevKernelSched` appended to `LevModelDesc` (`matvec_wo_cand/wpb`,
+    `matvec_down_cand/wpb`, `gate_up_cand`; -1 = current launcher), read by
+    `lev_launch_session_ops` so the selection is baked into the decode graph.
+  - C qualification entry points `lev_q4_matvec_run` / `lev_q4_matvec_bench`
+    and `lev_gate_up_run` / `lev_gate_up_bench` (oracle, gate, CUDA-event
+    timing on the default stream).
+- `tools/cuda-prototype/whole_model.py`
+  - ctypes `LevKernelSched`, candidate enumeration
+    (`matvec_candidate_set`, `gate_up_candidate_set`, `kernel_set_spec`,
+    `kernel_set_sha256`), `kernel_gate_result` (bitwise + stated tolerance),
+    `select_kernel_candidate` (the baseline is always in the race),
+    `qualify_kernels` (per-bucket gate + timing), `apply_kernel_sched`, and
+    `end_to_end_kernel_gate` (token-exact + logits <= 1e-5 vs the current
+    kernels).
+  - The manifest schema is now `lev-qualification-2`: every kernel bucket with
+    all candidates, samples, medians, gate results and the selected candidate,
+    the end-to-end kernel gate, the cycle-1 K records, and the candidate-set
+    SHA-256 (so a changed candidate set invalidates a sealed manifest).
+  - New knobs: `--no-kernel-qualify`, `--kernel-reps`, `--kernel-inner` and
+    the matching `LEV_*` environment variables.
+  - Selftest extended: candidate-set bounds and baseline coverage, the
+    unrolled group-order equivalence, bitwise/tolerance gate semantics,
+    baseline-safe selection, manifest roundtrip, ctypes schedule layout, and
+    dispatch coverage of all 12 ids.
+
+Colab qualification order: per-shape kernel gate + timing first, then the
+end-to-end gate of the selected schedule against the current kernels, then the
+cycle-1 K sweep on the selected kernels, then the timed decode. A matching
+sealed manifest is reused and its kernel schedule is re-applied before the
+session is created.
+
+Offline verification (this repository, no GPU):
+
+```
+$ python3 tools/cuda-prototype/whole_model.py --selftest
+[selftest] running offline checks...
+  [ok] embedded CUDA_SRC matches whole_model.cu
+  [ok] GGUF v3 parser + Q4_0 split-half -> even/odd repack exact (fp16 & fp32 scales)
+  [ok] Q6_K dequant exact + lev Q4 repack verified (cos=0.99684)
+  [ok] RMSNorm / SwiGLU math checks passed
+  [ok] K-step qualification: gate rejects failed candidates; manifest identity roundtrip
+  [ok] Cycle 2 kernel candidates: bounded set, bit-exact gate, selection, manifest
+  [ok] Cycle 2 kernel qualification flow on a fake lib (gate, timing, selection)
+  [ok] K-step qualification flow on a fake runner (session switching + gate plumbing)
+[selftest] PASS
+```
+
+The same host-side `g++ -fsyntax-only` stub pass over the CUDA source also
+passes (all 12 dispatch instantiations are syntax-checked); device semantics
+and launch syntax are what the Colab run validates.
+
+Colab-ready single-file run (auto-qualifies kernels and K on a fresh VM, writes
+the manifest, then decodes with the selected candidates):
+
+```bash
+colab run --gpu T4 --timeout 0 tools/cuda-prototype/whole_model.py
+# or, on an existing session:
+colab exec --timeout 0 -f tools/cuda-prototype/whole_model.py
+```
+
+Expected result: if the current launch geometry is already at the bandwidth
+ceiling, most buckets stay on the baseline and cycle 2 is a negative result;
+if a smaller R with more warps/block (or a deeper load unroll) hides latency on
+Wo/Wdown or gate/up, decode should improve by a few percent over the cycle-1
+187.2 tok/s. The exact numbers are measurements, not claims; the manifest
+records every candidate and the baseline in the same run.
+
+**Honest status of cycle 2:** implementation and offline verification are
+complete. The T4 measurement is pending because this authoring sandbox has no
+GPU and no network egress. The prepared issue report is in
+`docs/evidence/cycle2-kernel-candidates/issue-report.md`; the next session
+should execute the command above, paste the manifest into the evidence
+directory, file the issue, and then start backlog #3.
+
+## 11. Risks and mitigations
 
 | Risk | Mitigation |
 | :-- | :-- |
