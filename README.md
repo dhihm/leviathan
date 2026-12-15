@@ -10,6 +10,13 @@ Leviathan is a personal project building a local LLM inference engine for Mac GP
 
 ## Current Progress
 
+- [Autonomous improvement loop](docs/AUTONOMOUS_LOOP.md): bounded Forge
+  candidates, correctness gates against a stated oracle, measured selection,
+  and qualification manifests for the CUDA prototype. Cycle 1 turns the
+  number of decode steps per CUDA Graph launch into a measured candidate;
+  its T4 measurement is pending, the implementation and offline selftest are
+  in `tools/cuda-prototype/whole_model.py`.
+
 ### Windows / AMD Vulkan (Rust, `rust/`)
 
 Ornith-1.5-9B (Q4_K_M) runs on the Radeon 890M of an ASUS ROG Ally X through Vulkan with the same Forge design: kernels emitted from an op spec, schedules derived per device and column count, correctness gates against a CPU reference, matrix-core (cooperative matrix) prefill, and MTP speculative decoding. Measured against llama.cpp b11393 (Vulkan) by alternating the engines on the same GPU under sustained load (about 35 W, 80 C), 512-token prompt, greedy:

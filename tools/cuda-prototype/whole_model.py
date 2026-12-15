@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import json
 import math
 import os
+import statistics
 import struct
 import subprocess
 import sys
@@ -35,6 +37,19 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 LLAMA_CPP_BASELINE_TOKS = 137.7
+QUAL_SCHEMA = "lev-qualification-1"
+
+
+def _env_ints(name: str, default: str) -> Tuple[int, ...]:
+    raw = os.environ.get(name, default)
+    return tuple(int(x) for x in raw.split(",") if x.strip())
+
+
+# Bounded schedule candidates: how many decode steps one CUDA Graph replays
+# per host launch. K=1 is the verified baseline; K>1 amortizes the per-token
+# host cost (ctypes + cudaGraphLaunch + cudaStreamSynchronize).
+K_CANDIDATES = _env_ints("LEV_K_CANDIDATES", "1,2,4,8")
+LEV_MAX_STEPS = 16
 DEFAULT_HF_REPO = "Qwen/Qwen2.5-1.5B-Instruct-GGUF"
 DEFAULT_HF_FILE = "qwen2.5-1.5b-instruct-q4_0.gguf"
 # Qwen2.5 BPE tokens for "The capital of France is"
@@ -75,9 +90,14 @@ CUDA_SRC = r"""// Standalone CUDA whole-model decode kernels for Leviathan's CUD
 //                            rmsnorm_quant, gate_up_swiglu_quant, Wdown
 //      + embed + out_norm_quant + lm_head_argmax + argmax_stage2 = 1 + 28*8 + 3 = 228
 //   2. CUDA Graph: the whole decode step (8 B pinned H2D of {token_id,pos} +
-//      228 kernels + 4 B pinned D2H of next_tok) is captured ONCE into a single
-//      cudaGraphExec_t and replayed every token ->
-//      1 cudaGraphLaunch + 1 cudaStreamSynchronize + one 4-byte copy per token.
+//      228 kernels + 4 B pinned D2H of next_tok) is captured ONCE into a
+//      cudaGraphExec_t and replayed per token. Cycle 1 extends this to K
+//      decode steps per graph launch (K = steps_per_launch, 1..16): steps
+//      i>0 read their token from the previous step's on-device argmax and
+//      their position from the step-0 position, so the per-token host cost
+//      (ctypes + cudaGraphLaunch + cudaStreamSynchronize) is paid 1/K as
+//      often. The Python driver qualifies K in {1,2,4,8} against a token-
+//      exact K=1 oracle and seals the winner in a qualification manifest.
 //   3. Grid re-shape for small-M matvecs (M <= 2048): R=4 rows/warp with 2
 //      warps/block (8 rows/block) -> 192 blocks (Wo/Wdown) instead of 24,
 //      QKV 256 blocks instead of 24+4+4, saturating all 40 T4 SMs.
@@ -87,6 +107,9 @@ CUDA_SRC = r"""// Standalone CUDA whole-model decode kernels for Leviathan's CUD
 //   5. int4 (128-bit) activation loads in the dp4a inner loop (was 4x int32).
 //   6. Two-stage argmax: 2374 block winners reduced by 1 block instead of one
 //      block scanning all 151,936 logits.
+//   7. Multi-step graph qualification (cycle 1): bounded K candidates, gate
+//      vs K=1 (exact greedy tokens + logits <= 1e-5), measured selection,
+//      manifest `lev-qualification-1`.
 //
 // Numerical contract: every fusion keeps the per-row dp4a accumulation order
 // (lane striding `g += 32`, 32-lane butterfly) and every quantization keeps the
@@ -1318,16 +1341,37 @@ static inline void launch_lm_head_argmax(
 // 8. Stateful CUDA-Graph decode session (primary fast path)
 // ---------------------------------------------------------------------------
 
+// Fill step i>0 token/pos from the previous step on-device argmax.
+// Step 0 token/pos come from the launch-time pinned H2D copy.
+__global__ void advance_step_params(
+    int32_t* __restrict__ step_params,
+    const int32_t* __restrict__ base_pos,
+    const int32_t* __restrict__ prev_tok,
+    int32_t step
+) {
+    step_params[0] = prev_tok[0];
+    step_params[1] = base_pos[0] + step;
+}
+
 extern "C" {
+
+// A session can capture K decode steps into one CUDA Graph (K = steps_per_launch).
+// The graph is launched once per K tokens, so the per-token host cost
+// (ctypes call + cudaGraphLaunch + cudaStreamSynchronize) is paid K times less
+// often. Step i>0 reads its token from the previous step's on-device argmax and
+// its position from the step-0 position written by the launch-time H2D copy.
+static constexpr int LEV_MAX_STEPS = 16;
 
 struct LevDecodeSession {
     LevModelDesc desc;
     LevLayerWeights* layers_copy;
 
     cudaStream_t stream;
-    int32_t* d_step_params;   // device [2]: {token_id, pos}
-    int32_t* h_step_params;   // pinned host [2]: {token_id, pos}
-    int32_t* h_next_tok;      // pinned host [1]
+    int32_t steps_per_launch; // K in [1, LEV_MAX_STEPS]
+    int32_t* d_step_params;   // device [LEV_MAX_STEPS * 2]: {token_id, pos} per step
+    int32_t* h_step_params;   // pinned host [LEV_MAX_STEPS * 2]
+    int32_t* d_next_toks;     // device [LEV_MAX_STEPS]: per-step greedy argmax
+    int32_t* h_next_toks;     // pinned host [LEV_MAX_STEPS]
     float* d_inv_freq;        // device [head_dim / 2]
     float* d_argmax_vals;     // device [lm_blocks]
     int32_t* d_argmax_idxs;   // device [lm_blocks]
@@ -1347,9 +1391,13 @@ struct LevDecodeSession {
 
 // Enqueue one full decode step on s->stream. All pointers are baked into the
 // captured graph; only d_step_params contents change between launches.
-static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits) {
+// step_idx selects which {token, pos} pair and which next_tok slot this step
+// uses inside a multi-step capture (0 for single-step launches).
+static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits, int32_t step_idx) {
     const LevModelDesc* m = &s->desc;
     cudaStream_t stream = s->stream;
+    int32_t* step_params = s->d_step_params + (size_t)step_idx * 2;
+    int32_t* next_tok = s->d_next_toks + step_idx;
     const int32_t D = m->hidden_size;
     const int32_t I = m->intermediate_size;
     const int32_t q_dim = m->n_heads * m->head_dim;
@@ -1364,11 +1412,11 @@ static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits) 
         int32_t blocks = (pairs + 255) / 256;
         if (f16) {
             embed_q4_0<true><<<blocks, 256, 0, stream>>>(
-                (const uint8_t*)m->tok_emb_pw, m->tok_emb_sc, m->x, s->d_step_params, 0, D
+                (const uint8_t*)m->tok_emb_pw, m->tok_emb_sc, m->x, step_params, 0, D
             );
         } else {
             embed_q4_0<false><<<blocks, 256, 0, stream>>>(
-                (const uint8_t*)m->tok_emb_pw, m->tok_emb_sc, m->x, s->d_step_params, 0, D
+                (const uint8_t*)m->tok_emb_pw, m->tok_emb_sc, m->x, step_params, 0, D
             );
         }
     }
@@ -1396,7 +1444,7 @@ static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits) 
             int32_t blocks = (total_q_pairs + 255) / 256;
             rope_and_kv_store<<<blocks, 256, 0, stream>>>(
                 m->q, m->k, m->v, kc, vc, s->d_inv_freq,
-                s->d_step_params, 0,
+                step_params, 0,
                 m->n_heads, m->n_kv_heads, m->head_dim, m->rope_theta
             );
         }
@@ -1405,7 +1453,7 @@ static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits) 
         attn_decode_gqa_quant<<<m->n_heads, m->head_dim, 0, stream>>>(
             m->q, kc, vc, m->attn_out,
             m->qxe, m->qxo, m->sx, m->sumq,
-            s->d_step_params, 1,
+            step_params, 1,
             m->n_heads, m->n_kv_heads, m->head_dim, fuse_attn_quant
         );
         if (!fuse_attn_quant) {
@@ -1445,7 +1493,7 @@ static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits) 
         launch_lm_head_argmax(
             m->lm_head_pw, m->lm_head_sc,
             m->qxe, m->qxo, m->sx, m->sumq,
-            m->logits, s->d_argmax_vals, s->d_argmax_idxs, m->next_tok,
+            m->logits, s->d_argmax_vals, s->d_argmax_idxs, next_tok,
             m->vocab_size, D, f16, stream
         );
     }
@@ -1453,12 +1501,16 @@ static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits) 
 
 int lev_session_destroy(void* session_ptr);
 
-int lev_session_create(
+int lev_session_create_k(
     const LevModelDesc* m,
     int32_t enable_graph,
+    int32_t steps_per_launch,
     void** out_session
 ) {
     if (m == nullptr || out_session == nullptr || m->layers == nullptr || m->n_layers <= 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (steps_per_launch < 1 || steps_per_launch > LEV_MAX_STEPS) {
         return (int)cudaErrorInvalidValue;
     }
     *out_session = nullptr;
@@ -1470,6 +1522,7 @@ int lev_session_create(
     s->desc = *m;
     s->graph_enabled = enable_graph ? 1 : 0;
     s->graph_captured = 0;
+    s->steps_per_launch = steps_per_launch;
 
     size_t layers_bytes = (size_t)m->n_layers * sizeof(LevLayerWeights);
     s->layers_copy = (LevLayerWeights*)malloc(layers_bytes);
@@ -1490,9 +1543,10 @@ int lev_session_create(
     int32_t ng_i = m->intermediate_size / LEV_Q4_GROUP_SIZE;
     s->lm_blocks = (m->vocab_size + 8 * LEV_DP4A_R - 1) / (8 * LEV_DP4A_R);
 
-    if ((err = cudaMalloc((void**)&s->d_step_params, 2 * sizeof(int32_t))) != cudaSuccess ||
-        (err = cudaHostAlloc((void**)&s->h_step_params, 2 * sizeof(int32_t), cudaHostAllocDefault)) != cudaSuccess ||
-        (err = cudaHostAlloc((void**)&s->h_next_tok, sizeof(int32_t), cudaHostAllocDefault)) != cudaSuccess ||
+    if ((err = cudaMalloc((void**)&s->d_step_params, (size_t)LEV_MAX_STEPS * 2 * sizeof(int32_t))) != cudaSuccess ||
+        (err = cudaHostAlloc((void**)&s->h_step_params, (size_t)LEV_MAX_STEPS * 2 * sizeof(int32_t), cudaHostAllocDefault)) != cudaSuccess ||
+        (err = cudaMalloc((void**)&s->d_next_toks, (size_t)LEV_MAX_STEPS * sizeof(int32_t))) != cudaSuccess ||
+        (err = cudaHostAlloc((void**)&s->h_next_toks, (size_t)LEV_MAX_STEPS * sizeof(int32_t), cudaHostAllocDefault)) != cudaSuccess ||
         (err = cudaMalloc((void**)&s->d_inv_freq, (size_t)half_dim * sizeof(float))) != cudaSuccess ||
         (err = cudaMalloc((void**)&s->d_argmax_vals, (size_t)s->lm_blocks * sizeof(float))) != cudaSuccess ||
         (err = cudaMalloc((void**)&s->d_argmax_idxs, (size_t)s->lm_blocks * sizeof(int32_t))) != cudaSuccess ||
@@ -1519,6 +1573,150 @@ int lev_session_create(
     return 0;
 }
 
+int lev_session_create(
+    const LevModelDesc* m,
+    int32_t enable_graph,
+    void** out_session
+) {
+    return lev_session_create_k(m, enable_graph, 1, out_session);
+}
+
+// Capture K decode steps + the H2D/D2H copies into one graph. The graph is
+// replayed once per K tokens; only the launch-time H2D contents change.
+static cudaError_t lev_capture_graph(LevDecodeSession* s) {
+    cudaStream_t stream = s->stream;
+    const int32_t K = s->steps_per_launch;
+    cudaError_t err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    (void)cudaMemcpyAsync(
+        s->d_step_params, s->h_step_params, 2 * sizeof(int32_t),
+        cudaMemcpyHostToDevice, stream
+    );
+    for (int32_t i = 0; i < K; ++i) {
+        if (i > 0) {
+            advance_step_params<<<1, 1, 0, stream>>>(
+                s->d_step_params + (size_t)i * 2, s->d_step_params + 1,
+                s->d_next_toks + (i - 1), i
+            );
+        }
+        lev_launch_session_ops(s, 1, i);
+    }
+    (void)cudaMemcpyAsync(
+        s->h_next_toks, s->d_next_toks, (size_t)K * sizeof(int32_t),
+        cudaMemcpyDeviceToHost, stream
+    );
+    cudaGraph_t graph = nullptr;
+    err = cudaStreamEndCapture(stream, &graph);
+    if (err != cudaSuccess) {
+        if (graph != nullptr) {
+            cudaGraphDestroy(graph);
+        }
+        return err;
+    }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    cudaError_t inst_err = cudaGraphInstantiate(&s->graph_logits, graph, 0);
+#elif defined(CUDART_VERSION) && CUDART_VERSION >= 11040
+    cudaError_t inst_err = cudaGraphInstantiateWithFlags(&s->graph_logits, graph, 0);
+#else
+    cudaError_t inst_err = cudaGraphInstantiate(&s->graph_logits, graph, nullptr, nullptr, 0);
+#endif
+    cudaGraphDestroy(graph);
+    if (inst_err != cudaSuccess) {
+        return inst_err;
+    }
+    s->graph_captured = 1;
+    return cudaSuccess;
+}
+
+// Launch one K-step graph (or K single steps when graphs are unavailable).
+// out_tokens receives all K greedy tokens; the caller feeds the last one back.
+int lev_session_step_k(
+    void* session_ptr,
+    int32_t token_id,
+    int32_t pos,
+    int32_t* out_tokens
+) {
+    if (session_ptr == nullptr) {
+        return (int)cudaErrorInvalidValue;
+    }
+    LevDecodeSession* s = (LevDecodeSession*)session_ptr;
+    const int32_t K = s->steps_per_launch;
+    if (pos < 0 || pos + K > s->desc.max_seq) {
+        return (int)cudaErrorInvalidValue;
+    }
+
+    if (s->graph_enabled && !s->graph_captured) {
+        cudaError_t sync_err = cudaStreamSynchronize(s->stream);
+        if (sync_err != cudaSuccess) {
+            return (int)sync_err;
+        }
+        cudaError_t cap_err = lev_capture_graph(s);
+        if (cap_err != cudaSuccess) {
+            s->graph_enabled = 0;
+            (void)cudaGetLastError();
+        }
+    }
+
+    if (s->graph_captured) {
+        volatile int32_t* h = s->h_step_params;
+        h[0] = token_id;
+        h[1] = pos;
+        cudaError_t err = cudaGraphLaunch(s->graph_logits, s->stream);
+        if (err != cudaSuccess) {
+            return (int)err;
+        }
+        err = cudaStreamSynchronize(s->stream);
+        if (err != cudaSuccess) {
+            return (int)err;
+        }
+        if (out_tokens != nullptr) {
+            volatile int32_t* hout = s->h_next_toks;
+            for (int32_t i = 0; i < K; ++i) {
+                out_tokens[i] = hout[i];
+            }
+        }
+        return 0;
+    }
+
+    // Fallback: K sequential single steps; the host feeds each token.
+    int32_t tok = token_id;
+    for (int32_t i = 0; i < K; ++i) {
+        volatile int32_t* h = s->h_step_params;
+        h[0] = tok;
+        h[1] = pos + i;
+        cudaError_t err = cudaMemcpyAsync(
+            s->d_step_params, s->h_step_params, 2 * sizeof(int32_t),
+            cudaMemcpyHostToDevice, s->stream
+        );
+        if (err != cudaSuccess) {
+            return (int)err;
+        }
+        lev_launch_session_ops(s, 1, 0);
+        err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            return (int)err;
+        }
+        err = cudaMemcpyAsync(
+            s->h_next_toks, s->d_next_toks, sizeof(int32_t),
+            cudaMemcpyDeviceToHost, s->stream
+        );
+        if (err != cudaSuccess) {
+            return (int)err;
+        }
+        err = cudaStreamSynchronize(s->stream);
+        if (err != cudaSuccess) {
+            return (int)err;
+        }
+        tok = s->h_next_toks[0];
+        if (out_tokens != nullptr) {
+            out_tokens[i] = tok;
+        }
+    }
+    return 0;
+}
+
 int lev_session_step(
     void* session_ptr,
     int32_t token_id,
@@ -1537,102 +1735,44 @@ int lev_session_step(
     // Non-final prefill tokens: enqueue and return without any host sync.
     if (compute_logits == 0) {
         set_step_params<<<1, 1, 0, s->stream>>>(s->d_step_params, token_id, pos);
-        lev_launch_session_ops(s, 0);
+        lev_launch_session_ops(s, 0, 0);
         return (int)cudaGetLastError();
     }
 
-    // Lazily capture the full decode step (H2D + 229 kernels + D2H) into one graph.
-    if (s->graph_enabled && !s->graph_captured) {
-        cudaError_t sync_err = cudaStreamSynchronize(s->stream);
-        if (sync_err != cudaSuccess) {
-            return (int)sync_err;
-        }
-        cudaError_t cap_err = cudaStreamBeginCapture(s->stream, cudaStreamCaptureModeRelaxed);
-        if (cap_err == cudaSuccess) {
-            cudaError_t e1 = cudaMemcpyAsync(
-                s->d_step_params, s->h_step_params, 2 * sizeof(int32_t),
-                cudaMemcpyHostToDevice, s->stream
-            );
-            lev_launch_session_ops(s, 1);
-            cudaError_t e2 = cudaGetLastError();
-            cudaError_t e3 = cudaMemcpyAsync(
-                s->h_next_tok, s->desc.next_tok, sizeof(int32_t),
-                cudaMemcpyDeviceToHost, s->stream
-            );
-            cudaGraph_t graph = nullptr;
-            cudaError_t end_err = cudaStreamEndCapture(s->stream, &graph);
-            cudaError_t launch_err = (e1 == cudaSuccess) ? e2 : e1;
-            if (launch_err == cudaSuccess && e3 == cudaSuccess &&
-                end_err == cudaSuccess && graph != nullptr) {
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
-                cudaError_t inst_err = cudaGraphInstantiate(&s->graph_logits, graph, 0);
-#elif defined(CUDART_VERSION) && CUDART_VERSION >= 11040
-                cudaError_t inst_err = cudaGraphInstantiateWithFlags(&s->graph_logits, graph, 0);
-#else
-                cudaError_t inst_err = cudaGraphInstantiate(&s->graph_logits, graph, nullptr, nullptr, 0);
-#endif
-                cudaGraphDestroy(graph);
-                if (inst_err == cudaSuccess) {
-                    s->graph_captured = 1;
-                } else {
-                    s->graph_enabled = 0;
-                }
-            } else {
-                if (graph != nullptr) {
-                    cudaGraphDestroy(graph);
-                }
-                s->graph_enabled = 0;
-            }
-        } else {
-            s->graph_enabled = 0;
-        }
-        // Clear any sticky capture error before falling back to the plain path.
-        if (!s->graph_captured) {
-            (void)cudaGetLastError();
-        }
+    // K=1 sessions use the captured graph. K>1 sessions run a single
+    // non-graph step (prefill) instead of their multi-step decode graph.
+    if (s->steps_per_launch == 1) {
+        return lev_session_step_k(s, token_id, pos, out_next_tok);
     }
 
-    volatile int32_t* h_params = s->h_step_params;
-    h_params[0] = token_id;
-    h_params[1] = pos;
-
-    cudaError_t err;
-    if (s->graph_captured) {
-        // 1 graph launch + 1 sync per token; the 8 B H2D and 4 B D2H are graph nodes.
-        err = cudaGraphLaunch(s->graph_logits, s->stream);
-        if (err != cudaSuccess) {
-            return (int)err;
-        }
-    } else {
-        err = cudaMemcpyAsync(
-            s->d_step_params, s->h_step_params, 2 * sizeof(int32_t),
-            cudaMemcpyHostToDevice, s->stream
-        );
-        if (err != cudaSuccess) {
-            return (int)err;
-        }
-        lev_launch_session_ops(s, 1);
-        err = cudaGetLastError();
-        if (err != cudaSuccess) {
-            return (int)err;
-        }
-        err = cudaMemcpyAsync(
-            s->h_next_tok, s->desc.next_tok, sizeof(int32_t),
-            cudaMemcpyDeviceToHost, s->stream
-        );
-        if (err != cudaSuccess) {
-            return (int)err;
-        }
+    volatile int32_t* h = s->h_step_params;
+    h[0] = token_id;
+    h[1] = pos;
+    cudaError_t err = cudaMemcpyAsync(
+        s->d_step_params, s->h_step_params, 2 * sizeof(int32_t),
+        cudaMemcpyHostToDevice, s->stream
+    );
+    if (err != cudaSuccess) {
+        return (int)err;
     }
-
+    lev_launch_session_ops(s, 1, 0);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        return (int)err;
+    }
+    err = cudaMemcpyAsync(
+        s->h_next_toks, s->d_next_toks, sizeof(int32_t),
+        cudaMemcpyDeviceToHost, s->stream
+    );
+    if (err != cudaSuccess) {
+        return (int)err;
+    }
     err = cudaStreamSynchronize(s->stream);
     if (err != cudaSuccess) {
         return (int)err;
     }
-
     if (out_next_tok != nullptr) {
-        volatile int32_t* h_out = s->h_next_tok;
-        *out_next_tok = h_out[0];
+        *out_next_tok = s->h_next_toks[0];
     }
     return 0;
 }
@@ -1684,7 +1824,8 @@ int lev_session_destroy(void* session_ptr) {
     }
     if (s->d_step_params != nullptr) cudaFree(s->d_step_params);
     if (s->h_step_params != nullptr) cudaFreeHost(s->h_step_params);
-    if (s->h_next_tok != nullptr) cudaFreeHost(s->h_next_tok);
+    if (s->d_next_toks != nullptr) cudaFree(s->d_next_toks);
+    if (s->h_next_toks != nullptr) cudaFreeHost(s->h_next_toks);
     if (s->d_inv_freq != nullptr) cudaFree(s->d_inv_freq);
     if (s->d_argmax_vals != nullptr) cudaFree(s->d_argmax_vals);
     if (s->d_argmax_idxs != nullptr) cudaFree(s->d_argmax_idxs);
@@ -2289,6 +2430,20 @@ def compile_cuda_so(arch: Optional[str] = None) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_void_p),
     ]
     lib.lev_session_create.restype = ctypes.c_int
+    lib.lev_session_create_k.argtypes = [
+        ctypes.POINTER(LevModelDesc),
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.lev_session_create_k.restype = ctypes.c_int
+    lib.lev_session_step_k.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.lev_session_step_k.restype = ctypes.c_int
     lib.lev_session_step.argtypes = [
         ctypes.c_void_p,
         ctypes.c_int32,
@@ -2321,6 +2476,7 @@ class CudaModelRunner:
         max_seq: int = 512,
         use_graph: bool = True,
         scales_f16: bool = True,
+        steps_per_launch: int = 1,
     ) -> None:
         self.lib = lib
         self.reader = reader
@@ -2329,6 +2485,7 @@ class CudaModelRunner:
         self._next_tok_c = ctypes.c_int32(0)
         self.use_graph = use_graph
         self.scales_f16 = scales_f16
+        self.steps_per_launch = int(steps_per_launch)
 
         arch = reader.meta.get("general.architecture", "qwen2")
         self.n_layers = int(reader.meta[f"{arch}.block_count"])
@@ -2421,13 +2578,22 @@ class CudaModelRunner:
             v_cache=self._malloc(kv_bytes),
         )
         _check_cuda(self.lib.lev_cuda_sync(), "init_sync")
+        self.create_session(self.steps_per_launch)
+
+    def create_session(self, steps_per_launch: int = 1) -> None:
+        """Replace the decode session; model weights and KV buffers stay resident."""
+        if self.session.value:
+            self.lib.lev_session_destroy(self.session)
+            self.session = ctypes.c_void_p(0)
+        self.steps_per_launch = int(steps_per_launch)
         _check_cuda(
-            self.lib.lev_session_create(
+            self.lib.lev_session_create_k(
                 ctypes.byref(self.desc),
                 1 if self.use_graph else 0,
+                self.steps_per_launch,
                 ctypes.byref(self.session),
             ),
-            "lev_session_create",
+            "lev_session_create_k",
         )
 
     def _malloc(self, nbytes: int) -> int:
@@ -2468,6 +2634,17 @@ class CudaModelRunner:
         if not compute_logits:
             return None
         return int(self._next_tok_c.value)
+
+    def step_k(self, token_id: int, pos: int) -> List[int]:
+        """Replay one K-step decode graph and return all K greedy tokens."""
+        out = (ctypes.c_int32 * self.steps_per_launch)()
+        _check_cuda(
+            self.lib.lev_session_step_k(
+                self.session, int(token_id), int(pos), out
+            ),
+            "lev_session_step_k",
+        )
+        return list(out)
 
     @property
     def graph_active(self) -> bool:
@@ -2543,6 +2720,222 @@ def compare_logits(logits: np.ndarray, ref_logits: np.ndarray) -> Dict[str, Any]
         "max_abs_diff": max_abs,
     }
 
+
+# ---------------------------------------------------------------------------
+# Forge qualification: bounded K-step schedules, gate vs the K=1 oracle,
+# measured selection, and a reusable qualification manifest.
+# ---------------------------------------------------------------------------
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def prefill(runner: CudaModelRunner, prompt_tokens: List[int]) -> Tuple[int, int]:
+    """Run the prompt through the current session; return (next_tok, pos).
+
+    Works for any K: non-final prompt tokens are enqueued without a host sync
+    and the final token runs one single-step launch (never the K-step graph).
+    """
+    pos = 0
+    next_tok = prompt_tokens[0]
+    for i, tid in enumerate(prompt_tokens):
+        is_last = i == len(prompt_tokens) - 1
+        out_tok = runner.step(tid, pos, compute_logits=is_last)
+        if is_last:
+            next_tok = int(out_tok)
+        pos += 1
+    return next_tok, pos
+
+
+def run_decode_k(
+    runner: CudaModelRunner,
+    next_tok: int,
+    pos: int,
+    n_tokens: int,
+    reps: int = 1,
+) -> Dict[str, Any]:
+    """Greedy-decode n_tokens with the session's K-step graph; median over reps."""
+    k = runner.steps_per_launch
+    if k < 1 or n_tokens < k or n_tokens % k != 0:
+        raise ValueError(f"n_tokens={n_tokens} must be a multiple of K={k}")
+    calls = n_tokens // k
+    samples: List[float] = []
+    tokens: List[int] = []
+    logits: Optional[np.ndarray] = None
+    for _ in range(max(1, reps)):
+        p = pos
+        t = next_tok
+        toks: List[int] = []
+        t0 = time.perf_counter()
+        for _ in range(calls):
+            out = runner.step_k(t, p)
+            toks.extend(out)
+            t = out[-1]
+            p += k
+        samples.append(time.perf_counter() - t0)
+        if not tokens:
+            tokens = toks
+            logits = runner.read_logits()
+    return {
+        "k": k,
+        "tokens": tokens,
+        "logits": logits,
+        "samples_s": samples,
+        "median_s": statistics.median(samples),
+        "tok_s": n_tokens / statistics.median(samples),
+    }
+
+
+def gate_vs_reference(
+    tokens: List[int],
+    logits: Optional[np.ndarray],
+    ref_tokens: List[int],
+    ref_logits: Optional[np.ndarray],
+) -> Dict[str, Any]:
+    tokens_match = list(tokens) == list(ref_tokens)
+    max_abs: Optional[float] = None
+    exact: Optional[bool] = None
+    if logits is not None and ref_logits is not None:
+        max_abs = float(
+            np.max(
+                np.abs(
+                    np.asarray(logits, dtype=np.float64)
+                    - np.asarray(ref_logits, dtype=np.float64)
+                )
+            )
+        )
+        exact = max_abs == 0.0
+    # Token-stream equality is the primary oracle; logits are allowed a tiny
+    # bound for scheduling-induced last-bit differences.
+    passed = tokens_match and (max_abs is None or max_abs <= 1e-5)
+    return {
+        "pass": bool(passed),
+        "tokens_match": bool(tokens_match),
+        "logits_max_abs": max_abs,
+        "logits_exact": exact,
+    }
+
+
+def select_k(records: List[Dict[str, Any]]) -> int:
+    """Fastest candidate whose gate passed; K=1 is the recorded baseline."""
+    passing = [r for r in records if r.get("gate", {}).get("pass")]
+    if not passing:
+        return 1
+    return int(max(passing, key=lambda r: r["tok_s"])["k"])
+
+
+def qualify_steps(
+    runner: CudaModelRunner,
+    prompt_tokens: List[int],
+    n_tokens: int,
+    k_candidates: Tuple[int, ...] = K_CANDIDATES,
+    reps: int = 3,
+) -> List[Dict[str, Any]]:
+    """Measure every bounded K candidate on the real device, gated vs K=1."""
+    if any(k < 1 or k > LEV_MAX_STEPS for k in k_candidates):
+        raise ValueError(f"K candidates must be in [1, {LEV_MAX_STEPS}]: {k_candidates}")
+    if 1 not in k_candidates:
+        k_candidates = (1,) + tuple(k_candidates)
+    n_tokens = max(n_tokens, max(k_candidates))
+    for k in k_candidates:
+        if n_tokens % k != 0:
+            raise ValueError(f"qualification token count {n_tokens} is not a multiple of K={k}")
+
+    records: List[Dict[str, Any]] = []
+    ref_tokens: List[int] = []
+    ref_logits: Optional[np.ndarray] = None
+    for k in k_candidates:
+        if runner.steps_per_launch != k:
+            runner.create_session(k)
+        next_tok, pos = prefill(runner, prompt_tokens)
+        if k != 1:
+            # Capture and warm the K-step graph, then restore the prompt state
+            # with the same session. The warmup tokens are deterministic, so the
+            # restored prompt KV slots match what the timed run rewrites.
+            run_decode_k(runner, next_tok, pos, min(2 * k, n_tokens), reps=1)
+            next_tok, pos = prefill(runner, prompt_tokens)
+        res = run_decode_k(runner, next_tok, pos, n_tokens, reps=reps)
+        if k == 1:
+            ref_tokens = res["tokens"]
+            ref_logits = res["logits"]
+        rec = {
+            "k": k,
+            "calls": n_tokens // k,
+            "tokens": n_tokens,
+            "samples_s": [round(s, 6) for s in res["samples_s"]],
+            "median_s": round(res["median_s"], 6),
+            "tok_s": round(res["tok_s"], 2),
+            "gate": gate_vs_reference(res["tokens"], res["logits"], ref_tokens, ref_logits),
+            "output_head": decode_token_pieces(runner.reader, res["tokens"][:8]),
+        }
+        records.append(rec)
+        print(
+            f"[qualify] K={k}: {rec['tok_s']:.1f} tok/s "
+            f"median {rec['median_s'] * 1e3:.1f} ms for {n_tokens} tokens "
+            f"gate={'pass' if rec['gate']['pass'] else 'FAIL'} "
+            f"(tokens_match={rec['gate']['tokens_match']}, "
+            f"logits_max_abs={rec['gate']['logits_max_abs']})",
+            flush=True,
+        )
+    return records
+
+
+def build_manifest(
+    records: List[Dict[str, Any]],
+    selected_k: int,
+    identity: Dict[str, Any],
+    gpu_name: str,
+    arch: str,
+    prompt_tokens: List[int],
+    n_tokens: int,
+) -> Dict[str, Any]:
+    baseline = next((r for r in records if r["k"] == 1), None)
+    selected = next((r for r in records if r["k"] == selected_k), None)
+    return {
+        "schema": QUAL_SCHEMA,
+        "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "device": {"name": gpu_name, "arch": arch},
+        "model": identity["model"],
+        "source": identity["source"],
+        "bucket": {
+            "name": "short-context",
+            "context_tokens_max": 128,
+            "prompt_tokens": len(prompt_tokens),
+        },
+        "measurement": {"tokens": n_tokens, "reps": len(records[0]["samples_s"]) if records else 0},
+        "candidates": records,
+        "selected": {
+            "k": selected_k,
+            "tok_s": selected["tok_s"] if selected else None,
+            "median_s": selected["median_s"] if selected else None,
+        },
+        "baseline": {
+            "k": 1,
+            "tok_s": baseline["tok_s"] if baseline else None,
+        },
+        "rival": {
+            "engine": "llama.cpp",
+            "decode_tok_s": LLAMA_CPP_BASELINE_TOKS,
+            "source": "issue #14, same GGUF, same Colab T4, 63-token decode",
+        },
+    }
+
+
+def manifest_identity_matches(
+    manifest: Dict[str, Any], identity: Dict[str, Any]
+) -> bool:
+    if not isinstance(manifest, dict) or manifest.get("schema") != QUAL_SCHEMA:
+        return False
+    model = manifest.get("model") or {}
+    source = manifest.get("source") or {}
+    return (
+        model.get("sha256") == identity["model"]["sha256"]
+        and source.get("cuda_sha256") == identity["source"]["cuda_sha256"]
+        and (manifest.get("device") or {}).get("arch") == identity["device"]["arch"]
+    )
 
 # ---------------------------------------------------------------------------
 # Offline CPU self-test
@@ -2697,6 +3090,100 @@ def run_selftest() -> int:
     swiglu = (g / (1.0 + np.exp(-g))) * u
     assert np.isfinite(swiglu).all()
     print("  [ok] RMSNorm / SwiGLU math checks passed")
+
+    # 4. Bounded K-step qualification: selection must reject failed gates
+    assert 1 <= max(K_CANDIDATES) <= LEV_MAX_STEPS
+    assert tuple(sorted(set(K_CANDIDATES))) == tuple(K_CANDIDATES), (
+        "K candidates must be unique and ascending"
+    )
+    fake = [
+        {
+            "k": 1, "tok_s": 150.0, "median_s": 0.40, "calls": 64, "tokens": 64,
+            "samples_s": [0.40], "output_head": "",
+            "gate": {"pass": True, "tokens_match": True, "logits_max_abs": 0.0, "logits_exact": True},
+        },
+        {
+            "k": 2, "tok_s": 168.0, "median_s": 0.35, "calls": 32, "tokens": 64,
+            "samples_s": [0.35], "output_head": "",
+            "gate": {"pass": True, "tokens_match": True, "logits_max_abs": 0.0, "logits_exact": True},
+        },
+        {
+            "k": 4, "tok_s": 184.0, "median_s": 0.32, "calls": 16, "tokens": 64,
+            "samples_s": [0.32], "output_head": "",
+            "gate": {"pass": True, "tokens_match": True, "logits_max_abs": 0.0, "logits_exact": True},
+        },
+        {
+            "k": 8, "tok_s": 205.0, "median_s": 0.28, "calls": 8, "tokens": 64,
+            "samples_s": [0.28], "output_head": "",
+            "gate": {"pass": False, "tokens_match": False, "logits_max_abs": 0.25, "logits_exact": False},
+        },
+    ]
+    assert select_k(fake) == 4, "selection must pick the fastest gate-passing candidate"
+    assert select_k([fake[3]]) == 1, "no passing candidate must fall back to K=1"
+    assert gate_vs_reference([1, 2, 3], None, [1, 2, 3], None)["pass"] is True
+    assert gate_vs_reference([1, 2, 4], None, [1, 2, 3], None)["pass"] is False
+    vec = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    assert gate_vs_reference([1], vec, [1], vec)["logits_exact"] is True
+    assert gate_vs_reference([1], vec, [1], vec + np.float32(1e-3))["pass"] is False
+
+    ident = {
+        "model": {"file": "model.gguf", "bytes": 123, "sha256": "a" * 64},
+        "source": {"cuda_sha256": "b" * 64},
+        "device": {"name": "Tesla T4", "arch": "sm_75"},
+    }
+    man = build_manifest(fake, 4, ident, "Tesla T4", "sm_75", [1, 2, 3], 64)
+    assert json.loads(json.dumps(man)) == man
+    assert manifest_identity_matches(man, ident)
+    stale = json.loads(json.dumps(ident))
+    stale["source"]["cuda_sha256"] = "c" * 64
+    assert not manifest_identity_matches(man, stale)
+    assert man["selected"]["k"] == 4 and man["baseline"]["k"] == 1
+
+    for sym in (
+        "lev_session_create_k",
+        "lev_session_step_k",
+        "advance_step_params",
+        "LEV_MAX_STEPS",
+    ):
+        assert sym in CUDA_SRC, f"embedded CUDA source is missing {sym}"
+    import re as _re
+
+    _m = _re.search(r"LEV_MAX_STEPS\s*=\s*(\d+)", CUDA_SRC)
+    assert _m and int(_m.group(1)) == LEV_MAX_STEPS, (
+        "CUDA LEV_MAX_STEPS must match the Python-side bound"
+    )
+    assert 64 % 8 == 0 and 64 // 8 == 8
+    print("  [ok] K-step qualification: gate rejects failed candidates; manifest identity roundtrip")
+
+    # 5. Fake-runner qualification flow: session K switching and gate plumbing
+    class _FakeReader:
+        meta: Dict[str, Any] = {}
+
+    class _FakeRunner:
+        def __init__(self) -> None:
+            self.steps_per_launch = 0
+            self.reader = _FakeReader()
+            self.sessions: List[int] = []
+
+        def create_session(self, steps_per_launch: int = 1) -> None:
+            self.steps_per_launch = int(steps_per_launch)
+            self.sessions.append(int(steps_per_launch))
+
+        def step(self, token_id: int, pos: int, compute_logits: bool = True) -> int:
+            return (int(token_id) * 3 + 1) % 1000
+
+        def step_k(self, token_id: int, pos: int) -> List[int]:
+            return [(int(token_id) + i + 1) % 1000 for i in range(self.steps_per_launch)]
+
+        def read_logits(self) -> np.ndarray:
+            return np.array([1.0, 2.0, 3.0], dtype=np.float32)
+
+    fake_runner = _FakeRunner()
+    flow = qualify_steps(fake_runner, [1, 2, 3], n_tokens=8, k_candidates=(1, 2, 4), reps=1)
+    assert all(r["gate"]["pass"] for r in flow), flow
+    assert fake_runner.sessions == [1, 2, 4], fake_runner.sessions
+    assert select_k(flow) in (1, 2, 4)
+    print("  [ok] K-step qualification flow on a fake runner (session switching + gate plumbing)")
     print("[selftest] PASS")
     return 0
 
@@ -2713,28 +3200,74 @@ def main() -> int:
     ap.add_argument("--cache-dir", type=str, default="/tmp/lev_gguf_cache", help="GGUF cache dir")
     ap.add_argument("--arch", type=str, default=None, help="CUDA sm arch (e.g. sm_75)")
     ap.add_argument("--tokens", type=str, default=None, help="Comma-separated prompt token IDs")
-    ap.add_argument("--decode-tokens", type=int, default=64, help="Number of tokens to decode")
+    ap.add_argument(
+        "--decode-tokens", type=int,
+        default=int(os.environ.get("LEV_DECODE_TOKENS", "64")),
+        help="Number of tokens to decode",
+    )
     ap.add_argument("--max-seq", type=int, default=512, help="KV cache max sequence length")
     ap.add_argument("--ref-logits", type=str, default=None, help="Path to reference .npy logits")
     ap.add_argument("--hf-ref", type=str, default=None, help="Optional HF model ID for logits gate")
     ap.add_argument("--no-graph", action="store_true", help="Disable CUDA Graph capture")
     ap.add_argument("--fp32-scales", action="store_true", help="Use fp32 weight scales instead of fp16")
+    ap.add_argument(
+        "--no-qualify", action="store_true",
+        default=os.environ.get("LEV_NO_QUALIFY") == "1",
+        help="Skip K-step qualification (use K=1 or --steps)",
+    )
+    ap.add_argument(
+        "--requalify", action="store_true",
+        default=os.environ.get("LEV_REQUALIFY") == "1",
+        help="Ignore an existing manifest and re-qualify",
+    )
+    ap.add_argument(
+        "--steps", type=int,
+        default=int(os.environ["LEV_STEPS"]) if os.environ.get("LEV_STEPS") else None,
+        help="Force K steps per CUDA Graph launch",
+    )
+    ap.add_argument(
+        "--manifest", type=str,
+        default=os.environ.get("LEV_MANIFEST", "/tmp/lev_whole_model_qualification.json"),
+        help="Qualification manifest path (written and reused)",
+    )
+    ap.add_argument(
+        "--qualify-tokens", type=int,
+        default=int(os.environ.get("LEV_QUALIFY_TOKENS", "64")),
+        help="Timed decode tokens per K candidate",
+    )
+    ap.add_argument(
+        "--qualify-reps", type=int,
+        default=int(os.environ.get("LEV_QUALIFY_REPS", "3")),
+        help="Timed repetitions per K candidate",
+    )
+    ap.add_argument(
+        "--k-candidates", type=str,
+        default=os.environ.get("LEV_K_CANDIDATES", "1,2,4,8"),
+        help="Comma-separated bounded K candidates",
+    )
     args = ap.parse_known_args()[0]
 
     if args.selftest:
         return run_selftest()
+
+    k_candidates = tuple(int(x) for x in args.k_candidates.split(",") if x.strip())
+    if not k_candidates or any(k < 1 or k > LEV_MAX_STEPS for k in k_candidates):
+        raise SystemExit(f"invalid K candidates: {k_candidates}")
+    if len(set(k_candidates)) != len(k_candidates):
+        raise SystemExit(f"duplicate K candidates: {k_candidates}")
 
     gguf_path = (
         Path(args.gguf)
         if args.gguf
         else download_gguf(args.repo, args.file, Path(args.cache_dir))
     )
-    lib = compile_cuda_so(args.arch)
+    arch = args.arch or detect_sm_arch()
+    lib = compile_cuda_so(arch)
 
     name_buf = ctypes.create_string_buffer(128)
     lib.lev_cuda_device_name(name_buf, 128)
     gpu_name = name_buf.value.decode("utf-8", errors="replace")
-    print(f"[gpu] {gpu_name}", flush=True)
+    print(f"[gpu] {gpu_name} ({arch})", flush=True)
 
     t0 = time.perf_counter()
     reader = GGUFReader(gguf_path)
@@ -2757,22 +3290,90 @@ def main() -> int:
         if args.tokens
         else list(DEFAULT_PROMPT_TOKENS)
     )
-    assert len(prompt_tokens) + args.decode_tokens <= args.max_seq
+    n_decode = max(1, args.decode_tokens)
+    assert len(prompt_tokens) + n_decode <= args.max_seq
 
-    # Prefill prompt
-    pos = 0
-    next_tok = prompt_tokens[0]
-    for i, tid in enumerate(prompt_tokens):
-        is_last = i == len(prompt_tokens) - 1
-        out_tok = runner.step(tid, pos, compute_logits=is_last)
-        if is_last:
-            next_tok = int(out_tok)
-        pos += 1
+    identity = {
+        "model": {
+            "file": str(gguf_path),
+            "bytes": gguf_path.stat().st_size,
+            "sha256": sha256_file(gguf_path),
+        },
+        "source": {
+            "cuda_sha256": hashlib.sha256(CUDA_SRC.encode("utf-8")).hexdigest(),
+        },
+        "device": {"name": gpu_name, "arch": arch},
+    }
+    manifest_path = Path(args.manifest)
 
+    # Reuse a matching sealed manifest; otherwise qualify the bounded K set.
+    manifest = None
+    if not args.no_qualify and not args.requalify and manifest_path.exists():
+        try:
+            loaded = json.loads(manifest_path.read_text())
+            if manifest_identity_matches(loaded, identity):
+                manifest = loaded
+                print(
+                    f"[qualify] reusing manifest {manifest_path} "
+                    f"(selected K={manifest['selected']['k']})",
+                    flush=True,
+                )
+            else:
+                print("[qualify] existing manifest is stale; requalifying", flush=True)
+        except Exception as exc:
+            print(f"[qualify] could not read manifest ({exc}); requalifying", flush=True)
+
+    records: List[Dict[str, Any]] = []
+    if args.steps is not None:
+        selected_k = int(args.steps)
+        print(f"[qualify] forced K={selected_k}", flush=True)
+    elif manifest is not None:
+        selected_k = int(manifest["selected"]["k"])
+        records = manifest["candidates"]
+    elif args.no_qualify:
+        selected_k = 1
+    else:
+        records = qualify_steps(
+            runner, prompt_tokens, args.qualify_tokens, k_candidates, args.qualify_reps
+        )
+        selected_k = select_k(records)
+        manifest = build_manifest(
+            records, selected_k, identity, gpu_name, arch, prompt_tokens, args.qualify_tokens
+        )
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(json.dumps(manifest, indent=2))
+        print("MANIFEST_JSON_BEGIN", flush=True)
+        print(json.dumps(manifest, indent=2), flush=True)
+        print("MANIFEST_JSON_END", flush=True)
+        print(f"[qualify] manifest -> {manifest_path}", flush=True)
+
+    base_rec = next((r for r in records if r["k"] == 1), None)
+    sel_rec = next((r for r in records if r["k"] == selected_k), None)
+    if sel_rec is not None:
+        line = f"[qualify] selected K={selected_k}: {sel_rec['tok_s']:.1f} tok/s"
+        if base_rec is not None and selected_k != 1 and base_rec["tok_s"]:
+            line += (
+                f" (K=1 baseline {base_rec['tok_s']:.1f} tok/s, "
+                f"{sel_rec['tok_s'] / base_rec['tok_s']:.2f}x)"
+            )
+        print(line, flush=True)
+
+    if selected_k < 1 or selected_k > LEV_MAX_STEPS:
+        raise SystemExit(f"K={selected_k} outside [1, {LEV_MAX_STEPS}]")
+    n_final = n_decode
+    if n_final % selected_k:
+        n_final += selected_k - (n_final % selected_k)
+    assert len(prompt_tokens) + n_final <= args.max_seq
+
+    # Prefill, then warm the selected K-step graph (capture) and restore the
+    # prompt state before the timed run.
+    if runner.steps_per_launch != selected_k:
+        runner.create_session(selected_k)
+    next_tok, pos = prefill(runner, prompt_tokens)
     first_logits = runner.read_logits()
     print(
         f"[session] cuda_graph={'ON' if runner.graph_active else 'OFF'} "
-        f"scales={'fp16' if runner.scales_f16 else 'fp32'}",
+        f"scales={'fp16' if runner.scales_f16 else 'fp32'} K={selected_k}",
         flush=True,
     )
     top5_idx = np.argsort(first_logits)[-5:][::-1].tolist()
@@ -2801,24 +3402,20 @@ def main() -> int:
         except Exception as exc:
             print(f"[parity] skipped HF ref ({exc})", flush=True)
 
-    # Timed autoregressive decode
-    generated = [next_tok]
-    _check_cuda(lib.lev_cuda_sync(), "pre_decode_sync")
-    t_start = time.perf_counter()
-    for _ in range(args.decode_tokens - 1):
-        next_tok = int(runner.step(next_tok, pos, compute_logits=True))
-        generated.append(next_tok)
-        pos += 1
-    _check_cuda(lib.lev_cuda_sync(), "post_decode_sync")
-    elapsed = time.perf_counter() - t_start
-    n_timed = max(1, args.decode_tokens - 1)
-    toks = n_timed / elapsed
+    if selected_k != 1:
+        run_decode_k(runner, next_tok, pos, min(2 * selected_k, n_final), reps=1)
+        next_tok, pos = prefill(runner, prompt_tokens)
+
+    final = run_decode_k(runner, next_tok, pos, n_final, reps=1)
+    generated = [next_tok] + final["tokens"]
+    elapsed = final["median_s"]
+    toks = final["tok_s"]
     ratio = toks / LLAMA_CPP_BASELINE_TOKS
 
     print(f"[decode] prompt: {decode_token_pieces(reader, prompt_tokens)!r}", flush=True)
     print(f"[decode] output: {decode_token_pieces(reader, generated)!r}", flush=True)
     print(
-        f"[bench] {n_timed} tokens in {elapsed:.3f}s -> {toks:.1f} tok/s "
+        f"[bench] {n_final} tokens in {elapsed:.3f}s -> {toks:.1f} tok/s "
         f"(vs llama.cpp {LLAMA_CPP_BASELINE_TOKS} tok/s: {ratio:.2f}x)",
         flush=True,
     )
