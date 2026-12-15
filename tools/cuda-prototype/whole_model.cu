@@ -30,9 +30,14 @@
 //                            rmsnorm_quant, gate_up_swiglu_quant, Wdown
 //      + embed + out_norm_quant + lm_head_argmax + argmax_stage2 = 1 + 28*8 + 3 = 228
 //   2. CUDA Graph: the whole decode step (8 B pinned H2D of {token_id,pos} +
-//      228 kernels + 4 B pinned D2H of next_tok) is captured ONCE into a single
-//      cudaGraphExec_t and replayed every token ->
-//      1 cudaGraphLaunch + 1 cudaStreamSynchronize + one 4-byte copy per token.
+//      228 kernels + 4 B pinned D2H of next_tok) is captured ONCE into a
+//      cudaGraphExec_t and replayed per token. Cycle 1 extends this to K
+//      decode steps per graph launch (K = steps_per_launch, 1..16): steps
+//      i>0 read their token from the previous step's on-device argmax and
+//      their position from the step-0 position, so the per-token host cost
+//      (ctypes + cudaGraphLaunch + cudaStreamSynchronize) is paid 1/K as
+//      often. The Python driver qualifies K in {1,2,4,8} against a token-
+//      exact K=1 oracle and seals the winner in a qualification manifest.
 //   3. Grid re-shape for small-M matvecs (M <= 2048): R=4 rows/warp with 2
 //      warps/block (8 rows/block) -> 192 blocks (Wo/Wdown) instead of 24,
 //      QKV 256 blocks instead of 24+4+4, saturating all 40 T4 SMs.
@@ -42,6 +47,9 @@
 //   5. int4 (128-bit) activation loads in the dp4a inner loop (was 4x int32).
 //   6. Two-stage argmax: 2374 block winners reduced by 1 block instead of one
 //      block scanning all 151,936 logits.
+//   7. Multi-step graph qualification (cycle 1): bounded K candidates, gate
+//      vs K=1 (exact greedy tokens + logits <= 1e-5), measured selection,
+//      manifest `lev-qualification-1`.
 //
 // Numerical contract: every fusion keeps the per-row dp4a accumulation order
 // (lane striding `g += 32`, 32-lane butterfly) and every quantization keeps the
@@ -1273,16 +1281,37 @@ static inline void launch_lm_head_argmax(
 // 8. Stateful CUDA-Graph decode session (primary fast path)
 // ---------------------------------------------------------------------------
 
+// Fill step i>0 token/pos from the previous step on-device argmax.
+// Step 0 token/pos come from the launch-time pinned H2D copy.
+__global__ void advance_step_params(
+    int32_t* __restrict__ step_params,
+    const int32_t* __restrict__ base_pos,
+    const int32_t* __restrict__ prev_tok,
+    int32_t step
+) {
+    step_params[0] = prev_tok[0];
+    step_params[1] = base_pos[0] + step;
+}
+
 extern "C" {
+
+// A session can capture K decode steps into one CUDA Graph (K = steps_per_launch).
+// The graph is launched once per K tokens, so the per-token host cost
+// (ctypes call + cudaGraphLaunch + cudaStreamSynchronize) is paid K times less
+// often. Step i>0 reads its token from the previous step's on-device argmax and
+// its position from the step-0 position written by the launch-time H2D copy.
+static constexpr int LEV_MAX_STEPS = 16;
 
 struct LevDecodeSession {
     LevModelDesc desc;
     LevLayerWeights* layers_copy;
 
     cudaStream_t stream;
-    int32_t* d_step_params;   // device [2]: {token_id, pos}
-    int32_t* h_step_params;   // pinned host [2]: {token_id, pos}
-    int32_t* h_next_tok;      // pinned host [1]
+    int32_t steps_per_launch; // K in [1, LEV_MAX_STEPS]
+    int32_t* d_step_params;   // device [LEV_MAX_STEPS * 2]: {token_id, pos} per step
+    int32_t* h_step_params;   // pinned host [LEV_MAX_STEPS * 2]
+    int32_t* d_next_toks;     // device [LEV_MAX_STEPS]: per-step greedy argmax
+    int32_t* h_next_toks;     // pinned host [LEV_MAX_STEPS]
     float* d_inv_freq;        // device [head_dim / 2]
     float* d_argmax_vals;     // device [lm_blocks]
     int32_t* d_argmax_idxs;   // device [lm_blocks]
@@ -1302,9 +1331,13 @@ struct LevDecodeSession {
 
 // Enqueue one full decode step on s->stream. All pointers are baked into the
 // captured graph; only d_step_params contents change between launches.
-static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits) {
+// step_idx selects which {token, pos} pair and which next_tok slot this step
+// uses inside a multi-step capture (0 for single-step launches).
+static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits, int32_t step_idx) {
     const LevModelDesc* m = &s->desc;
     cudaStream_t stream = s->stream;
+    int32_t* step_params = s->d_step_params + (size_t)step_idx * 2;
+    int32_t* next_tok = s->d_next_toks + step_idx;
     const int32_t D = m->hidden_size;
     const int32_t I = m->intermediate_size;
     const int32_t q_dim = m->n_heads * m->head_dim;
@@ -1319,11 +1352,11 @@ static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits) 
         int32_t blocks = (pairs + 255) / 256;
         if (f16) {
             embed_q4_0<true><<<blocks, 256, 0, stream>>>(
-                (const uint8_t*)m->tok_emb_pw, m->tok_emb_sc, m->x, s->d_step_params, 0, D
+                (const uint8_t*)m->tok_emb_pw, m->tok_emb_sc, m->x, step_params, 0, D
             );
         } else {
             embed_q4_0<false><<<blocks, 256, 0, stream>>>(
-                (const uint8_t*)m->tok_emb_pw, m->tok_emb_sc, m->x, s->d_step_params, 0, D
+                (const uint8_t*)m->tok_emb_pw, m->tok_emb_sc, m->x, step_params, 0, D
             );
         }
     }
@@ -1351,7 +1384,7 @@ static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits) 
             int32_t blocks = (total_q_pairs + 255) / 256;
             rope_and_kv_store<<<blocks, 256, 0, stream>>>(
                 m->q, m->k, m->v, kc, vc, s->d_inv_freq,
-                s->d_step_params, 0,
+                step_params, 0,
                 m->n_heads, m->n_kv_heads, m->head_dim, m->rope_theta
             );
         }
@@ -1360,7 +1393,7 @@ static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits) 
         attn_decode_gqa_quant<<<m->n_heads, m->head_dim, 0, stream>>>(
             m->q, kc, vc, m->attn_out,
             m->qxe, m->qxo, m->sx, m->sumq,
-            s->d_step_params, 1,
+            step_params, 1,
             m->n_heads, m->n_kv_heads, m->head_dim, fuse_attn_quant
         );
         if (!fuse_attn_quant) {
@@ -1400,7 +1433,7 @@ static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits) 
         launch_lm_head_argmax(
             m->lm_head_pw, m->lm_head_sc,
             m->qxe, m->qxo, m->sx, m->sumq,
-            m->logits, s->d_argmax_vals, s->d_argmax_idxs, m->next_tok,
+            m->logits, s->d_argmax_vals, s->d_argmax_idxs, next_tok,
             m->vocab_size, D, f16, stream
         );
     }
@@ -1408,12 +1441,16 @@ static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits) 
 
 int lev_session_destroy(void* session_ptr);
 
-int lev_session_create(
+int lev_session_create_k(
     const LevModelDesc* m,
     int32_t enable_graph,
+    int32_t steps_per_launch,
     void** out_session
 ) {
     if (m == nullptr || out_session == nullptr || m->layers == nullptr || m->n_layers <= 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (steps_per_launch < 1 || steps_per_launch > LEV_MAX_STEPS) {
         return (int)cudaErrorInvalidValue;
     }
     *out_session = nullptr;
@@ -1425,6 +1462,7 @@ int lev_session_create(
     s->desc = *m;
     s->graph_enabled = enable_graph ? 1 : 0;
     s->graph_captured = 0;
+    s->steps_per_launch = steps_per_launch;
 
     size_t layers_bytes = (size_t)m->n_layers * sizeof(LevLayerWeights);
     s->layers_copy = (LevLayerWeights*)malloc(layers_bytes);
@@ -1445,9 +1483,10 @@ int lev_session_create(
     int32_t ng_i = m->intermediate_size / LEV_Q4_GROUP_SIZE;
     s->lm_blocks = (m->vocab_size + 8 * LEV_DP4A_R - 1) / (8 * LEV_DP4A_R);
 
-    if ((err = cudaMalloc((void**)&s->d_step_params, 2 * sizeof(int32_t))) != cudaSuccess ||
-        (err = cudaHostAlloc((void**)&s->h_step_params, 2 * sizeof(int32_t), cudaHostAllocDefault)) != cudaSuccess ||
-        (err = cudaHostAlloc((void**)&s->h_next_tok, sizeof(int32_t), cudaHostAllocDefault)) != cudaSuccess ||
+    if ((err = cudaMalloc((void**)&s->d_step_params, (size_t)LEV_MAX_STEPS * 2 * sizeof(int32_t))) != cudaSuccess ||
+        (err = cudaHostAlloc((void**)&s->h_step_params, (size_t)LEV_MAX_STEPS * 2 * sizeof(int32_t), cudaHostAllocDefault)) != cudaSuccess ||
+        (err = cudaMalloc((void**)&s->d_next_toks, (size_t)LEV_MAX_STEPS * sizeof(int32_t))) != cudaSuccess ||
+        (err = cudaHostAlloc((void**)&s->h_next_toks, (size_t)LEV_MAX_STEPS * sizeof(int32_t), cudaHostAllocDefault)) != cudaSuccess ||
         (err = cudaMalloc((void**)&s->d_inv_freq, (size_t)half_dim * sizeof(float))) != cudaSuccess ||
         (err = cudaMalloc((void**)&s->d_argmax_vals, (size_t)s->lm_blocks * sizeof(float))) != cudaSuccess ||
         (err = cudaMalloc((void**)&s->d_argmax_idxs, (size_t)s->lm_blocks * sizeof(int32_t))) != cudaSuccess ||
@@ -1474,6 +1513,150 @@ int lev_session_create(
     return 0;
 }
 
+int lev_session_create(
+    const LevModelDesc* m,
+    int32_t enable_graph,
+    void** out_session
+) {
+    return lev_session_create_k(m, enable_graph, 1, out_session);
+}
+
+// Capture K decode steps + the H2D/D2H copies into one graph. The graph is
+// replayed once per K tokens; only the launch-time H2D contents change.
+static cudaError_t lev_capture_graph(LevDecodeSession* s) {
+    cudaStream_t stream = s->stream;
+    const int32_t K = s->steps_per_launch;
+    cudaError_t err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    (void)cudaMemcpyAsync(
+        s->d_step_params, s->h_step_params, 2 * sizeof(int32_t),
+        cudaMemcpyHostToDevice, stream
+    );
+    for (int32_t i = 0; i < K; ++i) {
+        if (i > 0) {
+            advance_step_params<<<1, 1, 0, stream>>>(
+                s->d_step_params + (size_t)i * 2, s->d_step_params + 1,
+                s->d_next_toks + (i - 1), i
+            );
+        }
+        lev_launch_session_ops(s, 1, i);
+    }
+    (void)cudaMemcpyAsync(
+        s->h_next_toks, s->d_next_toks, (size_t)K * sizeof(int32_t),
+        cudaMemcpyDeviceToHost, stream
+    );
+    cudaGraph_t graph = nullptr;
+    err = cudaStreamEndCapture(stream, &graph);
+    if (err != cudaSuccess) {
+        if (graph != nullptr) {
+            cudaGraphDestroy(graph);
+        }
+        return err;
+    }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    cudaError_t inst_err = cudaGraphInstantiate(&s->graph_logits, graph, 0);
+#elif defined(CUDART_VERSION) && CUDART_VERSION >= 11040
+    cudaError_t inst_err = cudaGraphInstantiateWithFlags(&s->graph_logits, graph, 0);
+#else
+    cudaError_t inst_err = cudaGraphInstantiate(&s->graph_logits, graph, nullptr, nullptr, 0);
+#endif
+    cudaGraphDestroy(graph);
+    if (inst_err != cudaSuccess) {
+        return inst_err;
+    }
+    s->graph_captured = 1;
+    return cudaSuccess;
+}
+
+// Launch one K-step graph (or K single steps when graphs are unavailable).
+// out_tokens receives all K greedy tokens; the caller feeds the last one back.
+int lev_session_step_k(
+    void* session_ptr,
+    int32_t token_id,
+    int32_t pos,
+    int32_t* out_tokens
+) {
+    if (session_ptr == nullptr) {
+        return (int)cudaErrorInvalidValue;
+    }
+    LevDecodeSession* s = (LevDecodeSession*)session_ptr;
+    const int32_t K = s->steps_per_launch;
+    if (pos < 0 || pos + K > s->desc.max_seq) {
+        return (int)cudaErrorInvalidValue;
+    }
+
+    if (s->graph_enabled && !s->graph_captured) {
+        cudaError_t sync_err = cudaStreamSynchronize(s->stream);
+        if (sync_err != cudaSuccess) {
+            return (int)sync_err;
+        }
+        cudaError_t cap_err = lev_capture_graph(s);
+        if (cap_err != cudaSuccess) {
+            s->graph_enabled = 0;
+            (void)cudaGetLastError();
+        }
+    }
+
+    if (s->graph_captured) {
+        volatile int32_t* h = s->h_step_params;
+        h[0] = token_id;
+        h[1] = pos;
+        cudaError_t err = cudaGraphLaunch(s->graph_logits, s->stream);
+        if (err != cudaSuccess) {
+            return (int)err;
+        }
+        err = cudaStreamSynchronize(s->stream);
+        if (err != cudaSuccess) {
+            return (int)err;
+        }
+        if (out_tokens != nullptr) {
+            volatile int32_t* hout = s->h_next_toks;
+            for (int32_t i = 0; i < K; ++i) {
+                out_tokens[i] = hout[i];
+            }
+        }
+        return 0;
+    }
+
+    // Fallback: K sequential single steps; the host feeds each token.
+    int32_t tok = token_id;
+    for (int32_t i = 0; i < K; ++i) {
+        volatile int32_t* h = s->h_step_params;
+        h[0] = tok;
+        h[1] = pos + i;
+        cudaError_t err = cudaMemcpyAsync(
+            s->d_step_params, s->h_step_params, 2 * sizeof(int32_t),
+            cudaMemcpyHostToDevice, s->stream
+        );
+        if (err != cudaSuccess) {
+            return (int)err;
+        }
+        lev_launch_session_ops(s, 1, 0);
+        err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            return (int)err;
+        }
+        err = cudaMemcpyAsync(
+            s->h_next_toks, s->d_next_toks, sizeof(int32_t),
+            cudaMemcpyDeviceToHost, s->stream
+        );
+        if (err != cudaSuccess) {
+            return (int)err;
+        }
+        err = cudaStreamSynchronize(s->stream);
+        if (err != cudaSuccess) {
+            return (int)err;
+        }
+        tok = s->h_next_toks[0];
+        if (out_tokens != nullptr) {
+            out_tokens[i] = tok;
+        }
+    }
+    return 0;
+}
+
 int lev_session_step(
     void* session_ptr,
     int32_t token_id,
@@ -1492,102 +1675,44 @@ int lev_session_step(
     // Non-final prefill tokens: enqueue and return without any host sync.
     if (compute_logits == 0) {
         set_step_params<<<1, 1, 0, s->stream>>>(s->d_step_params, token_id, pos);
-        lev_launch_session_ops(s, 0);
+        lev_launch_session_ops(s, 0, 0);
         return (int)cudaGetLastError();
     }
 
-    // Lazily capture the full decode step (H2D + 229 kernels + D2H) into one graph.
-    if (s->graph_enabled && !s->graph_captured) {
-        cudaError_t sync_err = cudaStreamSynchronize(s->stream);
-        if (sync_err != cudaSuccess) {
-            return (int)sync_err;
-        }
-        cudaError_t cap_err = cudaStreamBeginCapture(s->stream, cudaStreamCaptureModeRelaxed);
-        if (cap_err == cudaSuccess) {
-            cudaError_t e1 = cudaMemcpyAsync(
-                s->d_step_params, s->h_step_params, 2 * sizeof(int32_t),
-                cudaMemcpyHostToDevice, s->stream
-            );
-            lev_launch_session_ops(s, 1);
-            cudaError_t e2 = cudaGetLastError();
-            cudaError_t e3 = cudaMemcpyAsync(
-                s->h_next_tok, s->desc.next_tok, sizeof(int32_t),
-                cudaMemcpyDeviceToHost, s->stream
-            );
-            cudaGraph_t graph = nullptr;
-            cudaError_t end_err = cudaStreamEndCapture(s->stream, &graph);
-            cudaError_t launch_err = (e1 == cudaSuccess) ? e2 : e1;
-            if (launch_err == cudaSuccess && e3 == cudaSuccess &&
-                end_err == cudaSuccess && graph != nullptr) {
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
-                cudaError_t inst_err = cudaGraphInstantiate(&s->graph_logits, graph, 0);
-#elif defined(CUDART_VERSION) && CUDART_VERSION >= 11040
-                cudaError_t inst_err = cudaGraphInstantiateWithFlags(&s->graph_logits, graph, 0);
-#else
-                cudaError_t inst_err = cudaGraphInstantiate(&s->graph_logits, graph, nullptr, nullptr, 0);
-#endif
-                cudaGraphDestroy(graph);
-                if (inst_err == cudaSuccess) {
-                    s->graph_captured = 1;
-                } else {
-                    s->graph_enabled = 0;
-                }
-            } else {
-                if (graph != nullptr) {
-                    cudaGraphDestroy(graph);
-                }
-                s->graph_enabled = 0;
-            }
-        } else {
-            s->graph_enabled = 0;
-        }
-        // Clear any sticky capture error before falling back to the plain path.
-        if (!s->graph_captured) {
-            (void)cudaGetLastError();
-        }
+    // K=1 sessions use the captured graph. K>1 sessions run a single
+    // non-graph step (prefill) instead of their multi-step decode graph.
+    if (s->steps_per_launch == 1) {
+        return lev_session_step_k(s, token_id, pos, out_next_tok);
     }
 
-    volatile int32_t* h_params = s->h_step_params;
-    h_params[0] = token_id;
-    h_params[1] = pos;
-
-    cudaError_t err;
-    if (s->graph_captured) {
-        // 1 graph launch + 1 sync per token; the 8 B H2D and 4 B D2H are graph nodes.
-        err = cudaGraphLaunch(s->graph_logits, s->stream);
-        if (err != cudaSuccess) {
-            return (int)err;
-        }
-    } else {
-        err = cudaMemcpyAsync(
-            s->d_step_params, s->h_step_params, 2 * sizeof(int32_t),
-            cudaMemcpyHostToDevice, s->stream
-        );
-        if (err != cudaSuccess) {
-            return (int)err;
-        }
-        lev_launch_session_ops(s, 1);
-        err = cudaGetLastError();
-        if (err != cudaSuccess) {
-            return (int)err;
-        }
-        err = cudaMemcpyAsync(
-            s->h_next_tok, s->desc.next_tok, sizeof(int32_t),
-            cudaMemcpyDeviceToHost, s->stream
-        );
-        if (err != cudaSuccess) {
-            return (int)err;
-        }
+    volatile int32_t* h = s->h_step_params;
+    h[0] = token_id;
+    h[1] = pos;
+    cudaError_t err = cudaMemcpyAsync(
+        s->d_step_params, s->h_step_params, 2 * sizeof(int32_t),
+        cudaMemcpyHostToDevice, s->stream
+    );
+    if (err != cudaSuccess) {
+        return (int)err;
     }
-
+    lev_launch_session_ops(s, 1, 0);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        return (int)err;
+    }
+    err = cudaMemcpyAsync(
+        s->h_next_toks, s->d_next_toks, sizeof(int32_t),
+        cudaMemcpyDeviceToHost, s->stream
+    );
+    if (err != cudaSuccess) {
+        return (int)err;
+    }
     err = cudaStreamSynchronize(s->stream);
     if (err != cudaSuccess) {
         return (int)err;
     }
-
     if (out_next_tok != nullptr) {
-        volatile int32_t* h_out = s->h_next_tok;
-        *out_next_tok = h_out[0];
+        *out_next_tok = s->h_next_toks[0];
     }
     return 0;
 }
@@ -1639,7 +1764,8 @@ int lev_session_destroy(void* session_ptr) {
     }
     if (s->d_step_params != nullptr) cudaFree(s->d_step_params);
     if (s->h_step_params != nullptr) cudaFreeHost(s->h_step_params);
-    if (s->h_next_tok != nullptr) cudaFreeHost(s->h_next_tok);
+    if (s->d_next_toks != nullptr) cudaFree(s->d_next_toks);
+    if (s->h_next_toks != nullptr) cudaFreeHost(s->h_next_toks);
     if (s->d_inv_freq != nullptr) cudaFree(s->d_inv_freq);
     if (s->d_argmax_vals != nullptr) cudaFree(s->d_argmax_vals);
     if (s->d_argmax_idxs != nullptr) cudaFree(s->d_argmax_idxs);
