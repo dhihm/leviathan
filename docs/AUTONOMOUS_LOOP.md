@@ -1,8 +1,8 @@
 # Autonomous improvement loop
 
-Status: active design; cycles 1-2 implemented and offline-verified (multi-step
-graph qualification, per-shape kernel candidates); T4 measurements pending
-(see §9-10).
+Status: active design; cycles 1-3 implemented and offline-verified (multi-step
+graph qualification, per-shape kernel candidates, batched decode); T4
+measurements pending (see §9-11).
 
 This document defines how Leviathan improves itself against open-source inference
 engines without an agent in the runtime path. It is the operating contract for
@@ -117,7 +117,7 @@ the metric that matters for the current claim (decode tok/s unless stated).
 | :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- |
 | 1 | **Multi-token CUDA graph**: replay K decode steps per host launch, K in {1,2,4,8}, selected per context bucket | bounded candidates; correctness gate vs K=1 oracle (token-exact + logits <= 1e-5); measured selection; qualification manifest | 3-25% decode (per-token host cost is paid 1/K as often; ~0 if the K=1 path already hides it) | 1 cycle | exact greedy token stream vs K=1; logits max abs; median of >=3 runs; manifest | llama.cpp 137.7 tok/s; prior Leviathan 159.5 | **cycle 1 implemented**; T4 measurement pending |
 | 2 | **Per-shape kernel candidates** for `q4_matvec` and `q4_gate_up_swiglu`: rows/warp R in {2,4,8,16}, group unroll U in {1,2,4}, warps/block NW in {4,8,16} | catalog ops; bounded candidates; bit-exact gate vs baseline variant; measured selection per (op, m, k) bucket; manifest | 5-15% decode (bandwidth/latency hiding on 76% of weight traffic) | 1 cycle | bitwise output buffers vs baseline on GPU; end-to-end decode; manifest | llama.cpp | **cycle 2 implemented**; T4 measurement pending |
-| 3 | **Batched decode** B in {2,4,8}: one weight pass serves B sequences | batched op variant; gate vs B=1 per-sequence outputs; measured selection per batch bucket | 2-4x aggregate tok/s at B=8 | 2 cycles | per-sequence token parity vs B=1; aggregate tok/s; TTFT | llama.cpp `-np` | planned |
+| 3 | **Batched decode** B in {2,4,8}: one weight pass serves B sequences | batched op variant; gate vs B=1 per-sequence outputs; measured selection per batch bucket | 2-4x aggregate tok/s at B=8 | 2 cycles | per-sequence token parity vs B=1; aggregate tok/s; TTFT | llama.cpp `-np` | **cycle 3 implemented**; T4 measurement pending |
 | 4 | **Chunked prefill** M in {16,32,64}: batched prompt projection instead of token-by-token prefill | prefill catalog op; gate vs token-by-token logits at prompt end; measured selection of M | 3-10x prefill | 2 cycles | prompt-end logits parity; prefill tok/s at 64/512/2048 | llama.cpp prefill | planned |
 | 5 | **Q4_K_M weights**: same-quant comparison with llama.cpp's default | `q4k_matvec` op; gate vs FP32 dequant oracle; measured selection | credibility (same quant); speed +/-5% | 2 cycles | logits vs dequant oracle; decode tok/s | llama.cpp Q4_K_M | planned |
 | 6 | **Q8_0 weights**: accuracy-first variant | `q8_matvec` op; gate vs dequant oracle | accuracy at ~2x traffic; decode -20-30% | 1-2 cycles | logits parity; decode tok/s | llama.cpp Q8_0 | planned |
@@ -463,15 +463,126 @@ complete. The T4 measurement is pending because this authoring sandbox has no
 GPU and no network egress. The prepared issue report is in
 `docs/evidence/cycle2-kernel-candidates/issue-report.md`; the next session
 should execute the command above, paste the manifest into the evidence
-directory, file the issue, and then start backlog #3.
+directory, file the issue, and then run cycle 3 (§11).
 
-## 11. Risks and mitigations
+## 11. Cycle 3 record: batched decode
+
+**Implemented item:** backlog #3. A batched decode session serves B sequences
+with one weight pass: the batch owns B KV-cache slots and B rows of every
+activation buffer, while each weight matrix is read once and applied to all B
+rows. B is a bounded candidate set, gated against per-sequence B=1 outputs and
+measured on aggregate tok/s.
+
+Changes:
+
+- `tools/cuda-prototype/whole_model.cu`
+  - Batched kernels: `embed_q4_0_batch`, `rmsnorm_quant_f32_batch`,
+    `dp4a_qkv_batch`, `rope_and_kv_store_batch`,
+    `attn_decode_gqa_quant_batch`, `dp4a_rows_batch`,
+    `dp4a_gate_up_swiglu_quant_batch`, `dp4a_lm_head_argmax_batch`,
+    `argmax_stage2_batch` and `advance_step_params_batch`, plus the shared
+    `lev_dot_rows_batch` / `lev_store_rows_batch` building blocks.
+  - `LevBatchSession`: B in {1,2,4,8}, K decode steps per CUDA Graph, per-step
+    `{token, pos}` per sequence, per-step per-sequence argmax, B KV-cache
+    slots, and batch-sized activation/quant buffers.
+  - Entry points `lev_batch_session_create_k`, `lev_batch_session_step_k`,
+    `lev_batch_session_step`, `lev_batch_session_read_logits`,
+    `lev_batch_session_import_kv` (single-session prompt KV into a batch slot),
+    `lev_batch_session_sync`, `lev_batch_session_graph_active` and
+    `lev_batch_session_destroy`.
+  - Numerical contract: every batched kernel keeps the single-sequence
+    per-row accumulation order (lane striding `g += 32`, per-row accumulator,
+    same 32-lane butterfly), so sequence b's greedy output is bit-identical to
+    a B=1 run of the same prompt.
+- `tools/cuda-prototype/whole_model.py`
+  - ctypes bindings and `CudaModelRunner.create_batch_session`,
+    `batch_step_k`, `batch_read_logits`, `batch_import_kv`,
+    `close_batch_session`.
+  - `batch_prompt_set` (B distinct equal-length prompts),
+    `batch_gate_result` (per-sequence exact token match + logits <= 1e-5),
+    `select_batch` (fastest aggregate gate-passing candidate),
+    `run_decode_batch` (lockstep decode, median over reps, aggregate and
+    per-sequence tok/s), `prefill_batch_slot`, `qualify_batch`.
+  - Manifest schema `lev-qualification-3`: a `batch` section with every B
+    candidate (samples, median, aggregate tok/s, per-sequence tok/s, per-
+    sequence gate, output heads), the selected B, the single-stream reference
+    and the rival note. `--b-candidates`, `--no-batch-qualify` and the
+    matching `LEV_*` environment variables.
+  - Selftest extended: B-candidate bounds, prompt-set distinctness,
+    per-sequence gate semantics, baseline-safe selection, manifest roundtrip,
+    CUDA symbol/dispatch coverage, and a fake-runner batched qualification
+    flow where a corrupted sequence rejects the candidate.
+
+The reference for every sequence is the production single-sequence session
+decoding that prompt alone with K=1; the gate requires the exact greedy token
+stream for every sequence (plus final logits <= 1e-5). The batched candidate
+prefills the same prompts through the single session and imports their KV into
+the batch slots, then decodes all sequences in lockstep. Aggregate tok/s is
+`B * tokens / time`; per-sequence tok/s is `tokens / time` and is the honest
+single-stream-equivalent number.
+
+Offline verification (this repository, no GPU):
+
+```
+$ python3 tools/cuda-prototype/whole_model.py --selftest
+[selftest] running offline checks...
+  [ok] whole_model_cuda.py CUDA_SRC matches whole_model.cu
+  [ok] GGUF v3 parser + Q4_0 split-half -> even/odd repack exact (fp16 & fp32 scales)
+  [ok] Q6_K dequant exact + lev Q4 repack verified (cos=0.99684)
+  [ok] RMSNorm / SwiGLU math checks passed
+  [ok] K-step qualification: gate rejects failed candidates; manifest identity roundtrip
+  [ok] Cycle 2 kernel candidates: bounded set, bit-exact gate, selection, manifest
+  [ok] Cycle 3 batched-decode symbols and dispatch coverage
+  [ok] Cycle 2 kernel qualification flow on a fake lib (gate, timing, selection)
+  [ok] K-step qualification flow on a fake runner (session switching + gate plumbing)
+  [ok] Cycle 3 batched decode: bounded B set, per-sequence gate, selection, manifest
+  [ok] Cycle 3 batched qualification flow on a fake runner (gate + selection)
+[selftest] PASS
+```
+
+The same host-side `g++ -fsyntax-only` stub pass over the CUDA source also
+passes; kernel launch syntax and device semantics are what the Colab run
+validates.
+
+Colab-ready single-file run (auto-qualifies kernels, K and B on a fresh VM,
+writes the manifest, then decodes single-stream and batched):
+
+```bash
+colab run --gpu T4 --timeout 0 tools/cuda-prototype/whole_model.py
+# or, on an existing session:
+colab exec --timeout 0 -f tools/cuda-prototype/whole_model.py
+```
+
+Expected result: aggregate tok/s should scale with B until the batched kernels
+become compute-bound or the weight pass stops fitting the latency budget; the
+manifest records every B candidate, the per-sequence gate and the
+single-stream baseline in the same run. Per-sequence tok/s should stay close to
+the single-stream number (the batch is lockstep, so each sequence advances at
+the same rate). The current single-stream reference is 184 tok/s (cycle-2
+selected schedule); the batched run reports Leviathan's aggregate and
+per-sequence tok/s next to it. The rival's single-stream number is
+llama.cpp at 137.7 tok/s; its batched aggregate must be measured separately
+with `llama-bench -np 2/4/8` on the same machine and reported alongside, never
+inferred from the single-stream number. The exact numbers are measurements,
+not claims.
+
+**Honest status of cycle 3:** implementation and offline verification are
+complete. The T4 measurement is pending because this authoring sandbox has no
+GPU and no network egress. The prepared issue report is in
+`docs/evidence/cycle3-batched-decode/issue-report.md`; the next session should
+execute the command above, paste the manifest into the evidence directory, file
+the issue, and then start backlog #4 (chunked prefill).
+
+## 12. Risks and mitigations
 
 | Risk | Mitigation |
 | :-- | :-- |
 | K-step graph capture fails or is slower (graph instantiate cost, node count) | The code falls back to K single steps automatically; the qualification records the failure and selection falls back to K=1. |
 | Token stream diverges for K>1 (a numerics bug) | The gate is token-exact + logits <= 1e-5 against K=1; a divergence rejects every K>1 candidate. |
 | Host overhead is already hidden (small K gain) | The manifest still records the K=1 baseline and the per-K medians; the cycle is then reported as a negative result and the loop moves to backlog #2. |
+| Batched decode diverges for one sequence (a batched kernel bug) | The gate is token-exact for every sequence against its B=1 oracle + logits <= 1e-5; a divergence rejects the candidate. |
+| Batched decode is launch/latency-bound, so B=8 barely beats B=1 in aggregate | The manifest records per-B aggregate and per-sequence tok/s next to the single-stream baseline; the cycle is then reported as a negative result and the loop re-ranks. |
+| Rival batched aggregate is unavailable in the run | Record llama.cpp's single-stream number, mark the batched aggregate as measured separately (`llama-bench -np`), and never infer it from the single-stream number. |
 | Rival measurement drift | Interleave A/B/A/B where possible; repeat rival before and after; record clocks/temperature. |
 | Colab quota or T4 unavailability | The loop stops after 3 blocked cycles and records the blocker; no unmeasured claim is filed. |
 | Quantization confound | State the quant in every table row; compare like with like. |
