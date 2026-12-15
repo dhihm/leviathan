@@ -927,3 +927,11 @@ rather than carrying a Python/Triton runtime dependency.
   llama.cpp's Q6_K lm_head path. This is a prototype driver
   (`ctypes` + standalone `.cu`), not yet wired into the `lev-cuda`
   provider or the catalog selection loop.
+
+The next step after this baseline is the autonomous improvement loop in
+[`AUTONOMOUS_LOOP.md`](AUTONOMOUS_LOOP.md): bounded Forge candidates,
+correctness gates against a stated oracle, measured selection, qualification
+manifests, and an English experiment-report issue for every win. Cycle 1
+turns the number of decode steps per CUDA Graph launch into a measured
+candidate; its T4 measurement is pending (the implementation and offline
+selftest are in `tools/cuda-prototype/whole_model.py`).
