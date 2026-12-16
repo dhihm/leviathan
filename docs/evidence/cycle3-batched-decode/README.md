@@ -1,6 +1,13 @@
 # Cycle 3 evidence: batched decode
 
-Status: implementation complete and offline-verified; T4 measurement pending.
+Status: B>1 candidates FAILED the per-sequence gate on Colab T4 on
+2026-12-15 (aggregate 347/596/776 tok/s at B=2/4/8, but only the last
+sequence matched its oracle; selected B=1 at 185.4 tok/s). Root cause: the
+qualification reset copied the single session's KV — which holds only the
+most recently prefilled prompt — into every batch slot. Fixed 2026-12-16 by
+re-prefilling each slot on reset (qualification and final batched decode),
+with a fake-runner regression test modelling single-session KV ownership.
+The 776 tok/s figure is not a valid result. T4 re-verification pending.
 
 This directory is the evidence slot for backlog #3 in
 `docs/AUTONOMOUS_LOOP.md`: turning decode batch size B into a bounded, gated,
