@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Standalone whole-model CUDA decode driver for Leviathan (Qwen2.5-1.5B Q4_0).
 
-Uses `tools/cuda-prototype/whole_model.cu` verbatim (split out into
-whole_model_cuda.py; fetched from GitHub when running as a single standalone
-file) so it runs on Colab T4 via
+Uses `tools/cuda-prototype/whole_model.cu` + `whole_model2.cu` verbatim
+(split into whole_model_cuda.py + whole_model_cuda2.py; both fetched from
+GitHub when running as a single standalone file) so it runs on Colab T4 via
 `colab exec -f tools/cuda-prototype/whole_model.py`.
 
 Usage:
@@ -15,7 +15,10 @@ Usage:
   #      q4_matvec and q4_gate_up_swiglu, gating each candidate bitwise
   #      against the current kernel on the same device buffers,
   #   2. qualifies the bounded K-step schedules on the selected kernels,
-  #   3. decodes with the selected candidates and writes the manifest.
+  #   3. qualifies the bounded batch sizes B in {1,2,4,8} for batched decode,
+  #      gating every candidate against per-sequence B=1 greedy outputs,
+  #   4. decodes single-stream and batched with the selected candidates and
+  #      writes the manifest.
   python3 tools/cuda-prototype/whole_model.py --decode-tokens 64
 
   # With local GGUF and optional HuggingFace FP16 logits parity gate:
@@ -44,7 +47,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 LLAMA_CPP_BASELINE_TOKS = 137.7
-QUAL_SCHEMA = "lev-qualification-2"
+QUAL_SCHEMA = "lev-qualification-3"
+BATCH_OP = "q4_decode_batch"
 
 
 def _env_ints(name: str, default: str) -> Tuple[int, ...]:
@@ -57,6 +61,9 @@ def _env_ints(name: str, default: str) -> Tuple[int, ...]:
 # host cost (ctypes + cudaGraphLaunch + cudaStreamSynchronize).
 K_CANDIDATES = _env_ints("LEV_K_CANDIDATES", "1,2,4,8")
 LEV_MAX_STEPS = 16
+
+# Cycle 3 bounded batch candidates (B_CANDIDATES, LEV_MAX_BATCH) live in
+# whole_model_batch.py so this file stays pushable via the GitHub API.
 
 # Cycle 2 bounded kernel-candidate set (AUTONOMOUS_LOOP backlog #2).
 # R = rows per warp, U = K-group load unroll (arithmetic order preserved, so
@@ -72,24 +79,60 @@ DEFAULT_HF_FILE = "qwen2.5-1.5b-instruct-q4_0.gguf"
 DEFAULT_PROMPT_TOKENS = [785, 6722, 315, 9625, 374]
 
 # ---------------------------------------------------------------------------
-# CUDA source (kept byte-for-byte identical to whole_model.cu in
-# whole_model_cuda.py, split out so this file stays pushable via the GitHub API)
+# CUDA source (kept byte-for-byte identical to whole_model.cu + whole_model2.cu,
+# split into whole_model_cuda.py + whole_model_cuda2.py so each file stays
+# pushable via the GitHub API)
 # ---------------------------------------------------------------------------
 try:
-    from whole_model_cuda import CUDA_SRC
+    from whole_model_cuda import CUDA_SRC_A
+    from whole_model_cuda2 import CUDA_SRC_B
 except ImportError:
-    # Standalone single-file mode (e.g. Colab): fetch the split-out module.
-    _CUDA_SRC_URL = (
+    # Standalone single-file mode (e.g. Colab): fetch both split-out modules.
+    _CUDA_SRC_URLS = (
         "https://raw.githubusercontent.com/dhihm/leviathan/main/"
-        "tools/cuda-prototype/whole_model_cuda.py"
+        "tools/cuda-prototype/whole_model_cuda.py",
+        "https://raw.githubusercontent.com/dhihm/leviathan/main/"
+        "tools/cuda-prototype/whole_model_cuda2.py",
     )
-    print(f"[cuda-src] fetching {_CUDA_SRC_URL}", flush=True)
-    _cuda_ns: Dict[str, Any] = {"__name__": "whole_model_cuda"}
+    _cuda_parts: List[str] = []
+    for _url, _key in zip(_CUDA_SRC_URLS, ("CUDA_SRC_A", "CUDA_SRC_B")):
+        print(f"[cuda-src] fetching {_url}", flush=True)
+        _cuda_ns: Dict[str, Any] = {"__name__": "whole_model_cuda"}
+        exec(
+            urllib.request.urlopen(_url, timeout=30).read().decode("utf-8"),
+            _cuda_ns,
+        )
+        _cuda_parts.append(_cuda_ns[_key])
+    CUDA_SRC_A, CUDA_SRC_B = _cuda_parts
+CUDA_SRC = CUDA_SRC_A + CUDA_SRC_B
+
+# ---------------------------------------------------------------------------
+# Batched-decode qualification helpers (cycle 3), split into
+# whole_model_batch.py so this file stays pushable via the GitHub API.
+# ---------------------------------------------------------------------------
+try:
+    from whole_model_batch import (
+        B_CANDIDATES,
+        LEV_MAX_BATCH,
+        batch_gate_result,
+        batch_prompt_set,
+        prefill_batch_slot,
+        qualify_batch,
+        run_decode_batch,
+        select_batch,
+    )
+except ImportError:
+    # Standalone single-file mode (e.g. Colab): fetch the split-out module and
+    # execute it in this namespace so it sees the host helpers defined below.
+    _BATCH_SRC_URL = (
+        "https://raw.githubusercontent.com/dhihm/leviathan/main/"
+        "tools/cuda-prototype/whole_model_batch.py"
+    )
+    print(f"[batch-src] fetching {_BATCH_SRC_URL}", flush=True)
     exec(
-        urllib.request.urlopen(_CUDA_SRC_URL, timeout=30).read().decode("utf-8"),
-        _cuda_ns,
+        urllib.request.urlopen(_BATCH_SRC_URL, timeout=30).read().decode("utf-8"),
+        globals(),
     )
-    CUDA_SRC = _cuda_ns["CUDA_SRC"]
 
 
 # ---------------------------------------------------------------------------
@@ -406,7 +449,7 @@ def quantize_f32_to_lev_q4(
 
 
 # ---------------------------------------------------------------------------
-# ctypes structs matching whole_model.cu
+# ctypes structs matching whole_model.cu + whole_model2.cu
 # ---------------------------------------------------------------------------
 class LevLayerWeights(ctypes.Structure):
     _fields_ = [
@@ -582,6 +625,46 @@ def compile_cuda_so(arch: Optional[str] = None) -> ctypes.CDLL:
     lib.lev_session_destroy.argtypes = [ctypes.c_void_p]
     lib.lev_session_destroy.restype = ctypes.c_int
 
+    # Cycle 3 batched decode session entry points.
+    lib.lev_batch_session_create_k.argtypes = [
+        ctypes.POINTER(LevModelDesc),
+        ctypes.c_int32,      # B in {1,2,4,8}
+        ctypes.c_int32,      # enable_graph
+        ctypes.c_int32,      # steps_per_launch (K)
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.lev_batch_session_create_k.restype = ctypes.c_int
+    lib.lev_batch_session_step_k.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),   # tokens[B]
+        ctypes.POINTER(ctypes.c_int32),   # pos[B]
+        ctypes.POINTER(ctypes.c_int32),   # out_tokens[K*B]
+    ]
+    lib.lev_batch_session_step_k.restype = ctypes.c_int
+    lib.lev_batch_session_step.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int32,
+    ]
+    lib.lev_batch_session_step.restype = ctypes.c_int
+    lib.lev_batch_session_read_logits.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p]
+    lib.lev_batch_session_read_logits.restype = ctypes.c_int
+    lib.lev_batch_session_import_kv.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+    ]
+    lib.lev_batch_session_import_kv.restype = ctypes.c_int
+    lib.lev_batch_session_sync.argtypes = [ctypes.c_void_p]
+    lib.lev_batch_session_sync.restype = ctypes.c_int
+    lib.lev_batch_session_graph_active.argtypes = [ctypes.c_void_p]
+    lib.lev_batch_session_graph_active.restype = ctypes.c_int
+    lib.lev_batch_session_destroy.argtypes = [ctypes.c_void_p]
+    lib.lev_batch_session_destroy.restype = ctypes.c_int
+
     # Cycle 2 per-shape kernel qualification entry points.
     _matvec_run_args = [
         ctypes.c_int32,      # cand (-1 = current baseline launcher)
@@ -654,6 +737,9 @@ class CudaModelRunner:
         self.reader = reader
         self.allocs: List[int] = []
         self.session = ctypes.c_void_p(0)
+        self.batch_session = ctypes.c_void_p(0)
+        self.batch_B = 0
+        self.batch_K = 1
         self._next_tok_c = ctypes.c_int32(0)
         self.use_graph = use_graph
         self.scales_f16 = scales_f16
@@ -833,6 +919,69 @@ class CudaModelRunner:
         )
         return list(out)
 
+    # ------------------------------------------------------------------
+    # Cycle 3: batched decode session (B sequences, one weight pass).
+    # ------------------------------------------------------------------
+    def create_batch_session(self, batch_size: int, steps_per_launch: int = 1) -> None:
+        """Replace the batched session; model weights stay resident."""
+        self.close_batch_session()
+        self.batch_B = int(batch_size)
+        self.batch_K = int(steps_per_launch)
+        _check_cuda(
+            self.lib.lev_batch_session_create_k(
+                ctypes.byref(self.desc),
+                self.batch_B,
+                1 if self.use_graph else 0,
+                self.batch_K,
+                ctypes.byref(self.batch_session),
+            ),
+            "lev_batch_session_create_k",
+        )
+
+    def close_batch_session(self) -> None:
+        if self.batch_session.value:
+            self.lib.lev_batch_session_destroy(self.batch_session)
+            self.batch_session = ctypes.c_void_p(0)
+
+    def batch_step_k(self, tokens: List[int], pos: List[int]) -> List[int]:
+        """Replay one K-step batched graph; return K*B tokens (step-major)."""
+        b = self.batch_B
+        k = self.batch_K
+        if len(tokens) != b or len(pos) != b:
+            raise ValueError(f"batch_step_k expects {b} tokens/positions")
+        toks = (ctypes.c_int32 * b)(*tokens)
+        poss = (ctypes.c_int32 * b)(*pos)
+        out = (ctypes.c_int32 * (b * k))()
+        _check_cuda(
+            self.lib.lev_batch_session_step_k(self.batch_session, toks, poss, out),
+            "lev_batch_session_step_k",
+        )
+        return list(out)
+
+    def batch_read_logits(self, seq_idx: int) -> np.ndarray:
+        out = np.empty(self.vocab_size, dtype=np.float32)
+        _check_cuda(
+            self.lib.lev_batch_session_read_logits(
+                self.batch_session, int(seq_idx), out.ctypes.data
+            ),
+            "lev_batch_session_read_logits",
+        )
+        return out
+
+    def batch_import_kv(self, seq_idx: int, n_tokens: int) -> None:
+        """Copy the single-session prompt KV into batch slot seq_idx."""
+        _check_cuda(
+            self.lib.lev_batch_session_import_kv(
+                self.batch_session,
+                int(seq_idx),
+                self.desc.k_cache,
+                self.desc.v_cache,
+                int(n_tokens),
+            ),
+            "lev_batch_session_import_kv",
+        )
+        _check_cuda(self.lib.lev_batch_session_sync(self.batch_session), "batch_sync")
+
     @property
     def graph_active(self) -> bool:
         return bool(self.session.value and self.lib.lev_session_graph_active(self.session))
@@ -850,6 +999,9 @@ class CudaModelRunner:
         return out
 
     def close(self) -> None:
+        if self.batch_session.value:
+            self.lib.lev_batch_session_destroy(self.batch_session)
+            self.batch_session = ctypes.c_void_p(0)
         if self.session.value:
             self.lib.lev_session_destroy(self.session)
             self.session = ctypes.c_void_p(0)
@@ -1595,9 +1747,14 @@ def build_manifest(
     n_tokens: int,
     kernels: Optional[Dict[str, Any]] = None,
     kernel_e2e: Optional[Dict[str, Any]] = None,
+    batch_records: Optional[List[Dict[str, Any]]] = None,
+    selected_b: int = 1,
+    batch_single: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     baseline = next((r for r in records if r["k"] == 1), None)
     selected = next((r for r in records if r["k"] == selected_k), None)
+    batch_records = batch_records or []
+    batch_selected = next((r for r in batch_records if r["b"] == selected_b), None)
     return {
         "schema": QUAL_SCHEMA,
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1622,6 +1779,9 @@ def build_manifest(
             "k": selected_k,
             "tok_s": selected["tok_s"] if selected else None,
             "median_s": selected["median_s"] if selected else None,
+            "b": selected_b,
+            "aggregate_tok_s": (batch_selected or {}).get("aggregate_tok_s"),
+            "per_seq_tok_s": (batch_selected or {}).get("per_seq_tok_s"),
             "kernels": {
                 b["site"]: {
                     "id": b["selected"]["id"],
@@ -1635,6 +1795,19 @@ def build_manifest(
         "baseline": {
             "k": 1,
             "tok_s": baseline["tok_s"] if baseline else None,
+        },
+        "batch": {
+            "op": BATCH_OP,
+            "candidates": batch_records,
+            "selected_b": selected_b,
+            "selected_aggregate_tok_s": (batch_selected or {}).get("aggregate_tok_s"),
+            "selected_per_seq_tok_s": (batch_selected or {}).get("per_seq_tok_s"),
+            "single_stream": batch_single or {},
+            "rival": {
+                "engine": "llama.cpp",
+                "single_decode_tok_s": LLAMA_CPP_BASELINE_TOKS,
+                "batched_aggregate": "measured separately (llama-bench -np); not part of this run",
+            },
         },
         "rival": {
             "engine": "llama.cpp",
@@ -1668,14 +1841,29 @@ def manifest_identity_matches(
 def run_selftest() -> int:
     print("[selftest] running offline checks...")
 
-    # 1. CUDA source sync check: whole_model_cuda.py CUDA_SRC vs whole_model.cu
-    cu_file = Path(__file__).with_name("whole_model.cu")
-    if cu_file.exists():
-        disk_src = cu_file.read_text(encoding="utf-8")
-        assert CUDA_SRC == disk_src, (
-            "whole_model_cuda.py CUDA_SRC is out of sync with whole_model.cu"
-        )
-        print("  [ok] whole_model_cuda.py CUDA_SRC matches whole_model.cu")
+    # 1. CUDA source sync check: the concatenated split modules vs the two
+    #    .cu halves (whole_model.cu + whole_model2.cu).
+    if "__file__" in globals():
+        cu_a = Path(__file__).with_name("whole_model.cu")
+        cu_b = Path(__file__).with_name("whole_model2.cu")
+        if cu_a.exists() and cu_b.exists():
+            disk_a = cu_a.read_text(encoding="utf-8")
+            disk_b = cu_b.read_text(encoding="utf-8")
+            assert CUDA_SRC_A == disk_a, (
+                "whole_model_cuda.py CUDA_SRC_A is out of sync with whole_model.cu"
+            )
+            assert CUDA_SRC_B == disk_b, (
+                "whole_model_cuda2.py CUDA_SRC_B is out of sync with "
+                "whole_model2.cu"
+            )
+            assert CUDA_SRC == disk_a + disk_b, (
+                "concatenated CUDA_SRC is out of sync with "
+                "whole_model.cu + whole_model2.cu"
+            )
+            print(
+                "  [ok] whole_model_cuda.py + whole_model_cuda2.py match "
+                "whole_model.cu + whole_model2.cu"
+            )
 
     # 2. GGUF v3 binary roundtrip + Q4_0 nibble repack check
     rng = np.random.default_rng(42)
@@ -1883,7 +2071,7 @@ def run_selftest() -> int:
     print("  [ok] K-step qualification: gate rejects failed candidates; manifest identity roundtrip")
 
     # 4c. Cycle 2 kernel candidates: bounded set, ids, gate, selection, manifest
-    assert QUAL_SCHEMA == "lev-qualification-2"
+    assert QUAL_SCHEMA == "lev-qualification-3"
     mcands = matvec_candidate_set()
     gcands = gate_up_candidate_set()
     assert mcands and gcands
@@ -2032,6 +2220,36 @@ def run_selftest() -> int:
     assert len(_re2.findall(r"LEV_DISPATCH_GATE_UP\(\d+, \d+\)", CUDA_SRC)) == 12
     print("  [ok] Cycle 2 kernel candidates: bounded set, bit-exact gate, selection, manifest")
 
+    # 4c2. Cycle 3 batched-decode symbols: every batched kernel, dispatcher
+    # (4 B values x 2 scale layouts) and session entry point must be present.
+    for sym in (
+        "lev_dot_rows_batch",
+        "lev_store_rows_batch",
+        "embed_q4_0_batch",
+        "rmsnorm_quant_f32_batch",
+        "dp4a_rows_batch",
+        "dp4a_qkv_batch",
+        "dp4a_gate_up_swiglu_quant_batch",
+        "dp4a_lm_head_argmax_batch",
+        "argmax_stage2_batch",
+        "rope_and_kv_store_batch",
+        "attn_decode_gqa_quant_batch",
+        "advance_step_params_batch",
+        "lev_batch_session_create_k",
+        "lev_batch_session_step_k",
+        "lev_batch_session_step",
+        "lev_batch_session_read_logits",
+        "lev_batch_session_import_kv",
+        "lev_batch_session_sync",
+        "lev_batch_session_destroy",
+    ):
+        assert sym in CUDA_SRC, f"embedded CUDA source is missing {sym}"
+    assert len(_re2.findall(r"LEV_DISPATCH_BATCH_MATVEC\(\d+, (?:true|false)\)", CUDA_SRC)) == 8
+    assert len(_re2.findall(r"LEV_DISPATCH_BATCH_QKV\(\d+, (?:true|false)\)", CUDA_SRC)) == 8
+    assert len(_re2.findall(r"LEV_DISPATCH_BATCH_GATE_UP\(\d+, (?:true|false)\)", CUDA_SRC)) == 8
+    assert len(_re2.findall(r"LEV_DISPATCH_BATCH_LM_HEAD\(\d+, (?:true|false)\)", CUDA_SRC)) == 8
+    print("  [ok] Cycle 3 batched-decode symbols and dispatch coverage")
+
     # 4d. Cycle 2 kernel qualification flow on a fake lib: the bad candidate is
     # rejected by the gate, the baseline is timed, and the fastest survivor is
     # selected per bucket without touching the GPU.
@@ -2161,6 +2379,133 @@ def run_selftest() -> int:
     assert fake_runner.sessions == [1, 2, 4], fake_runner.sessions
     assert select_k(flow) in (1, 2, 4)
     print("  [ok] K-step qualification flow on a fake runner (session switching + gate plumbing)")
+
+    # 5b. Cycle 3 batched decode: bounded B set, per-sequence gate, selection,
+    # manifest roundtrip and a fake-runner qualification flow.
+    assert 1 in B_CANDIDATES, "B=1 must be a candidate (batch-path baseline)"
+    assert all(1 <= bb <= LEV_MAX_BATCH for bb in B_CANDIDATES), B_CANDIDATES
+    assert tuple(sorted(set(B_CANDIDATES))) == tuple(B_CANDIDATES), B_CANDIDATES
+    _bm = _re.search(r"LEV_MAX_BATCH\s*=\s*(\d+)", CUDA_SRC)
+    assert _bm and int(_bm.group(1)) == LEV_MAX_BATCH, (
+        "CUDA LEV_MAX_BATCH must match the Python-side bound"
+    )
+    prompts_b = batch_prompt_set(DEFAULT_PROMPT_TOKENS, 4, vocab_size=151936)
+    assert len(prompts_b) == 4 and len({tuple(p) for p in prompts_b}) == 4
+    assert all(len(p) == len(DEFAULT_PROMPT_TOKENS) for p in prompts_b)
+    assert prompts_b[0] == list(DEFAULT_PROMPT_TOKENS)
+    assert all(0 <= t < 151936 for p in prompts_b for t in p)
+    assert batch_prompt_set([7], 1, 100) == [[7]]
+
+    g_ok = batch_gate_result([[1, 2], [3, 4]], [[1, 2], [3, 4]])
+    assert g_ok["pass"] and g_ok["all_tokens_match"] and g_ok["logits_max_abs"] is None
+    g_bad = batch_gate_result([[1, 2], [3, 5]], [[1, 2], [3, 4]])
+    assert not g_bad["pass"] and not g_bad["all_tokens_match"]
+    assert [e["tokens_match"] for e in g_bad["per_sequence"]] == [True, False]
+    v = np.array([1.0, 2.0], dtype=np.float32)
+    assert batch_gate_result([[1]], [[1]], [v], [v])["pass"]
+    assert batch_gate_result([[1]], [[1]], [v], [v + np.float32(1e-3)])["pass"] is False
+    fake_batch = [
+        {"b": 1, "aggregate_tok_s": 100.0, "gate": {"pass": True}},
+        {"b": 2, "aggregate_tok_s": 300.0, "gate": {"pass": True}},
+        {"b": 4, "aggregate_tok_s": 900.0, "gate": {"pass": False}},
+    ]
+    assert select_batch(fake_batch) == 2, "selection must skip a failed gate"
+    assert select_batch([fake_batch[2]]) == 1, "no passing candidate must fall back to B=1"
+    man_b = build_manifest(
+        [{"k": 1, "tok_s": 180.0, "median_s": 0.1, "samples_s": [0.1]}],
+        1, ident, "Tesla T4", "sm_75", DEFAULT_PROMPT_TOKENS, 64,
+        batch_records=fake_batch, selected_b=2,
+        batch_single={"per_seq_tok_s": [180.0, 179.0], "sequential_aggregate_tok_s": 360.0},
+    )
+    assert json.loads(json.dumps(man_b)) == man_b
+    assert man_b["batch"]["selected_b"] == 2
+    assert man_b["batch"]["selected_aggregate_tok_s"] == 300.0
+    assert man_b["selected"]["b"] == 2 and man_b["selected"]["aggregate_tok_s"] == 300.0
+    assert man_b["batch"]["rival"]["single_decode_tok_s"] == LLAMA_CPP_BASELINE_TOKS
+    assert manifest_identity_matches(man_b, ident)
+    print("  [ok] Cycle 3 batched decode: bounded B set, per-sequence gate, selection, manifest")
+
+    # 5c. Batched qualification flow on a fake runner: per-sequence tokens are
+    # compared against the single-stream reference, and a corrupted sequence
+    # rejects the whole candidate.
+    class _FakeBatchRunner:
+        def __init__(self, bad_b: Optional[int] = None) -> None:
+            self.vocab_size = 1000
+            self.reader = _FakeReader()
+            self.sessions: List[int] = []
+            self.batch_B = 0
+            self.batch_K = 1
+            self.bad_b = bad_b
+            # Model the real single-session KV: it holds only the most
+            # recently prefilled prompt, identified here by its final token.
+            self.single_kv_final_token: Optional[int] = None
+            self.imports: List[Tuple[int, Optional[int]]] = []
+
+        def create_session(self, steps_per_launch: int = 1) -> None:
+            self.steps_per_launch = int(steps_per_launch)
+            self.sessions.append(int(steps_per_launch))
+
+        def step(self, token_id: int, pos: int, compute_logits: bool = True) -> int:
+            if compute_logits:
+                self.single_kv_final_token = int(token_id)
+            return (int(token_id) * 3 + 1) % 1000
+
+        def step_k(self, token_id: int, pos: int) -> List[int]:
+            return [(int(token_id) + i + 1) % 1000 for i in range(self.steps_per_launch)]
+
+        def read_logits(self) -> np.ndarray:
+            return np.array([1.0, 2.0, 3.0], dtype=np.float32)
+
+        def create_batch_session(self, batch_size: int, steps_per_launch: int = 1) -> None:
+            self.batch_B = int(batch_size)
+            self.batch_K = int(steps_per_launch)
+
+        def close_batch_session(self) -> None:
+            self.batch_B = 0
+
+        def batch_import_kv(self, seq_idx: int, n_tokens: int) -> None:
+            self.imports.append((int(seq_idx), self.single_kv_final_token))
+
+        def batch_step_k(self, tokens: List[int], pos: List[int]) -> List[int]:
+            b = self.batch_B
+            k = self.batch_K
+            out: List[int] = []
+            for i in range(k):
+                for j in range(b):
+                    t = (int(tokens[j]) + i + 1) % 1000
+                    if self.bad_b == b and j == 1:
+                        t = (t + 1) % 1000
+                    out.append(t)
+            return out
+
+        def batch_read_logits(self, seq_idx: int) -> np.ndarray:
+            return np.array([1.0, 2.0, 3.0], dtype=np.float32)
+
+    fake_b = _FakeBatchRunner()
+    recs_b, single_b = qualify_batch(
+        fake_b, [10, 11, 12], n_tokens=4, b_candidates=(1, 2), k=1, reps=1
+    )
+    assert all(r["gate"]["pass"] for r in recs_b), recs_b
+    assert select_batch(recs_b) == 2
+    # Regression (2026-12-15 T4): reset must re-prefill each slot. Prompts are
+    # [10,11,12] and [10,11,13]; every import into slot b must copy that
+    # slot's own prompt KV, never the last-prefilled prompt's.
+    assert fake_b.imports, "batched qualification must import prompt KV"
+    for seq_idx, final_token in fake_b.imports:
+        assert final_token == 12 + seq_idx, fake_b.imports
+    assert single_b["sequential_aggregate_tok_s"] > 0
+    assert len(single_b["per_seq_tok_s"]) == 2
+
+    fake_bad = _FakeBatchRunner(bad_b=2)
+    recs_bad, _ = qualify_batch(
+        fake_bad, [10, 11, 12], n_tokens=4, b_candidates=(1, 2), k=1, reps=1
+    )
+    assert recs_bad[0]["gate"]["pass"], recs_bad[0]
+    assert not recs_bad[1]["gate"]["pass"], recs_bad[1]
+    assert [e["tokens_match"] for e in recs_bad[1]["gate"]["per_sequence"]] == [True, False]
+    assert select_batch(recs_bad) == 1
+    print("  [ok] Cycle 3 batched qualification flow on a fake runner (gate + selection)")
+
     print("[selftest] PASS")
     return 0
 
@@ -2223,6 +2568,16 @@ def main() -> int:
         help="Comma-separated bounded K candidates",
     )
     ap.add_argument(
+        "--b-candidates", type=str,
+        default=os.environ.get("LEV_B_CANDIDATES", "1,2,4,8"),
+        help="Comma-separated bounded batch-size candidates",
+    )
+    ap.add_argument(
+        "--no-batch-qualify", action="store_true",
+        default=os.environ.get("LEV_NO_BATCH_QUALIFY") == "1",
+        help="Skip the batched-decode qualification (single-stream only)",
+    )
+    ap.add_argument(
         "--no-kernel-qualify", action="store_true",
         default=os.environ.get("LEV_NO_KERNEL_QUALIFY") == "1",
         help="Skip the per-shape kernel candidate qualification",
@@ -2249,6 +2604,11 @@ def main() -> int:
         raise SystemExit(f"invalid K candidates: {k_candidates}")
     if len(set(k_candidates)) != len(k_candidates):
         raise SystemExit(f"duplicate K candidates: {k_candidates}")
+    b_candidates = tuple(int(x) for x in args.b_candidates.split(",") if x.strip())
+    if not b_candidates or any(bb not in (1, 2, 4, 8) for bb in b_candidates):
+        raise SystemExit(f"invalid B candidates (expected 1,2,4,8): {b_candidates}")
+    if len(set(b_candidates)) != len(b_candidates):
+        raise SystemExit(f"duplicate B candidates: {b_candidates}")
 
     gguf_path = (
         Path(args.gguf)
@@ -2308,14 +2668,17 @@ def main() -> int:
         try:
             loaded = json.loads(manifest_path.read_text())
             has_kernel_buckets = bool((loaded.get("kernels") or {}).get("buckets"))
+            has_batch = bool((loaded.get("batch") or {}).get("candidates"))
             if manifest_identity_matches(loaded, identity) and (
                 args.no_kernel_qualify or has_kernel_buckets
-            ):
+            ) and (args.no_batch_qualify or has_batch):
                 manifest = loaded
                 print(
                     f"[qualify] reusing manifest {manifest_path} "
                     f"(selected K={manifest['selected']['k']}, "
-                    f"{len((manifest.get('kernels') or {}).get('buckets', []))} kernel buckets)",
+                    f"selected B={manifest['selected'].get('b', 1)}, "
+                    f"{len((manifest.get('kernels') or {}).get('buckets', []))} kernel buckets, "
+                    f"{len((manifest.get('batch') or {}).get('candidates', []))} batch candidates)",
                     flush=True,
                 )
             else:
@@ -2326,6 +2689,9 @@ def main() -> int:
     records: List[Dict[str, Any]] = []
     kernels: Optional[Dict[str, Any]] = None
     kernel_e2e: Optional[Dict[str, Any]] = None
+    batch_records: List[Dict[str, Any]] = []
+    batch_single: Dict[str, Any] = {}
+    selected_b = 1
     if args.steps is not None:
         selected_k = int(args.steps)
         if (
@@ -2336,11 +2702,19 @@ def main() -> int:
             kernels = manifest["kernels"]
             kernel_e2e = manifest.get("kernel_end_to_end")
             apply_kernel_sched(runner, kernels)
+        if manifest is not None and (manifest.get("batch") or {}).get("candidates"):
+            batch_records = manifest["batch"]["candidates"]
+            batch_single = manifest["batch"].get("single_stream") or {}
+            selected_b = int(manifest["batch"].get("selected_b", 1))
         print(f"[qualify] forced K={selected_k}", flush=True)
     elif manifest is not None:
         selected_k = int(manifest["selected"]["k"])
         records = manifest["candidates"]
         e2e = manifest.get("kernel_end_to_end") or {}
+        if (manifest.get("batch") or {}).get("candidates"):
+            batch_records = manifest["batch"]["candidates"]
+            batch_single = manifest["batch"].get("single_stream") or {}
+            selected_b = int(manifest["batch"].get("selected_b", 1))
         if (manifest.get("kernels") or {}).get("buckets") and e2e.get("pass"):
             kernels = manifest["kernels"]
             kernel_e2e = e2e
@@ -2353,6 +2727,7 @@ def main() -> int:
             )
     elif args.no_qualify:
         selected_k = 1
+        selected_b = 1
     else:
         if not args.no_kernel_qualify:
             kernels = qualify_kernels(runner, args.kernel_reps, args.kernel_inner)
@@ -2376,9 +2751,16 @@ def main() -> int:
             runner, prompt_tokens, args.qualify_tokens, k_candidates, args.qualify_reps
         )
         selected_k = select_k(records)
+        if not args.no_batch_qualify:
+            batch_records, batch_single = qualify_batch(
+                runner, prompt_tokens, args.qualify_tokens,
+                b_candidates, selected_k, args.qualify_reps, runner.vocab_size,
+            )
+            selected_b = select_batch(batch_records)
         manifest = build_manifest(
             records, selected_k, identity, gpu_name, arch, prompt_tokens,
             args.qualify_tokens, kernels, kernel_e2e,
+            batch_records, selected_b, batch_single,
         )
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_path.write_text(json.dumps(manifest, indent=2))
@@ -2416,6 +2798,14 @@ def main() -> int:
                 f"{sel_rec['tok_s'] / base_rec['tok_s']:.2f}x)"
             )
         print(line, flush=True)
+    bs_rec = next((r for r in batch_records if r["b"] == selected_b), None)
+    if bs_rec is not None:
+        print(
+            f"[batch] selected B={selected_b}: aggregate "
+            f"{bs_rec['aggregate_tok_s']:.1f} tok/s, "
+            f"{bs_rec['per_seq_tok_s']:.1f} tok/s per sequence",
+            flush=True,
+        )
 
     if selected_k < 1 or selected_k > LEV_MAX_STEPS:
         raise SystemExit(f"K={selected_k} outside [1, {LEV_MAX_STEPS}]")
@@ -2478,6 +2868,42 @@ def main() -> int:
         f"(vs llama.cpp {LLAMA_CPP_BASELINE_TOKS} tok/s: {ratio:.2f}x)",
         flush=True,
     )
+
+    # Final batched decode with the selected B: the same prompt set as the
+    # qualification, prefill imported into the batch KV slots, timed over one
+    # clean run per sequence. Reports aggregate and per-sequence tok/s.
+    if selected_b > 1 and not args.no_batch_qualify:
+        runner.create_batch_session(selected_b, selected_k)
+        prompts_b = batch_prompt_set(prompt_tokens, selected_b, runner.vocab_size)
+        starts = [prefill_batch_slot(runner, prompts_b[b], b) for b in range(selected_b)]
+        next_toks = [s[0] for s in starts]
+        poss = [s[1] for s in starts]
+        # Re-prefill each slot on reset: batch_import_kv copies the single
+        # session's KV, which holds only the last prefilled prompt, so a
+        # bare import loop would clone that prompt into every slot.
+        def reset() -> None:
+            for b in range(selected_b):
+                prefill_batch_slot(runner, prompts_b[b], b)
+        run_decode_batch(runner, next_toks, poss, min(2 * selected_k, n_final), reps=1)
+        reset()
+        batch_final = run_decode_batch(
+            runner, next_toks, poss, n_final, reps=1, reset_fn=reset
+        )
+        agg = batch_final["aggregate_tok_s"]
+        per = batch_final["per_seq_tok_s"]
+        print(
+            f"[batch] B={selected_b} K={selected_k}: {selected_b} sequences x "
+            f"{n_final} tokens in {batch_final['median_s']:.3f}s -> "
+            f"aggregate {agg:.1f} tok/s, {per:.1f} tok/s per sequence "
+            f"(single-stream {toks:.1f} tok/s: {agg / toks:.2f}x aggregate)",
+            flush=True,
+        )
+        for b in range(selected_b):
+            print(
+                f"[batch] seq {b}: "
+                f"{decode_token_pieces(reader, [next_toks[b]] + batch_final['tokens_per_seq'][b])!r}",
+                flush=True,
+            )
     runner.close()
     return 0
 
