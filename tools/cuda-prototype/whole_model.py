@@ -1,28 +1,20 @@
 #!/usr/bin/env python3
 """Standalone whole-model CUDA decode driver for Leviathan (Qwen2.5-1.5B Q4_0).
 
-Uses `tools/cuda-prototype/whole_model.cu` + `whole_model2.cu` verbatim
-(split into whole_model_cuda.py + whole_model_cuda2.py; both fetched from
-GitHub when running as a single standalone file) so it runs on Colab T4 via
-`colab exec -f tools/cuda-prototype/whole_model.py`.
+Uses `whole_model.cu` + `whole_model2.cu` + `whole_model3.cu` verbatim, split
+into whole_model_cuda.py + whole_model_cuda2.py + whole_model_cuda3.py (all
+fetched from GitHub when running as a single standalone file), so it runs on
+Colab T4 via `colab exec -f tools/cuda-prototype/whole_model.py`.
 
-Usage:
-  # Offline CPU self-test (GGUF parser, Q4_0 repack, math refs, .cu sync):
-  python3 tools/cuda-prototype/whole_model.py --selftest
+  python3 tools/cuda-prototype/whole_model.py --selftest     # offline CPU check
+  python3 tools/cuda-prototype/whole_model.py --decode-tokens 64   # Colab T4
 
-  # End-to-end on Colab T4 (downloads Qwen2.5-1.5B-Instruct Q4_0 GGUF):
-  #   1. qualifies the bounded per-shape kernel candidates (R, U, WPB) for
-  #      q4_matvec and q4_gate_up_swiglu, gating each candidate bitwise
-  #      against the current kernel on the same device buffers,
-  #   2. qualifies the bounded K-step schedules on the selected kernels,
-  #   3. qualifies the bounded batch sizes B in {1,2,4,8} for batched decode,
-  #      gating every candidate against per-sequence B=1 greedy outputs,
-  #   4. decodes single-stream and batched with the selected candidates and
-  #      writes the manifest.
-  python3 tools/cuda-prototype/whole_model.py --decode-tokens 64
+The GPU run qualifies, in order: per-shape kernel candidates (bitwise gate),
+K-step CUDA-Graph schedules (token-exact gate), batched decode B in {1,2,4,8}
+(per-sequence gate) and chunked prefill M in {16,32,64} (prompt-end logits
+gate), then decodes with the selected candidates and writes the manifest.
 
-  # With local GGUF and optional HuggingFace FP16 logits parity gate:
-  python3 tools/cuda-prototype/whole_model.py --gguf /path/to/model.gguf --hf-ref Qwen/Qwen2.5-1.5B-Instruct
+  --gguf /path/to/model.gguf --hf-ref Qwen/Qwen2.5-1.5B-Instruct   # local + HF gate
 """
 
 from __future__ import annotations
@@ -31,7 +23,6 @@ import argparse
 import ctypes
 import hashlib
 import json
-import math
 import os
 import statistics
 import struct
@@ -47,7 +38,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 LLAMA_CPP_BASELINE_TOKS = 137.7
-QUAL_SCHEMA = "lev-qualification-3"
+QUAL_SCHEMA = "lev-qualification-4"
 BATCH_OP = "q4_decode_batch"
 
 
@@ -86,16 +77,21 @@ DEFAULT_PROMPT_TOKENS = [785, 6722, 315, 9625, 374]
 try:
     from whole_model_cuda import CUDA_SRC_A
     from whole_model_cuda2 import CUDA_SRC_B
+    from whole_model_cuda3 import CUDA_SRC_C
 except ImportError:
-    # Standalone single-file mode (e.g. Colab): fetch both split-out modules.
+    # Standalone single-file mode (e.g. Colab): fetch all split-out modules.
     _CUDA_SRC_URLS = (
         "https://raw.githubusercontent.com/dhihm/leviathan/main/"
         "tools/cuda-prototype/whole_model_cuda.py",
         "https://raw.githubusercontent.com/dhihm/leviathan/main/"
         "tools/cuda-prototype/whole_model_cuda2.py",
+        "https://raw.githubusercontent.com/dhihm/leviathan/main/"
+        "tools/cuda-prototype/whole_model_cuda3.py",
     )
     _cuda_parts: List[str] = []
-    for _url, _key in zip(_CUDA_SRC_URLS, ("CUDA_SRC_A", "CUDA_SRC_B")):
+    for _url, _key in zip(
+        _CUDA_SRC_URLS, ("CUDA_SRC_A", "CUDA_SRC_B", "CUDA_SRC_C")
+    ):
         print(f"[cuda-src] fetching {_url}", flush=True)
         _cuda_ns: Dict[str, Any] = {"__name__": "whole_model_cuda"}
         exec(
@@ -103,8 +99,8 @@ except ImportError:
             _cuda_ns,
         )
         _cuda_parts.append(_cuda_ns[_key])
-    CUDA_SRC_A, CUDA_SRC_B = _cuda_parts
-CUDA_SRC = CUDA_SRC_A + CUDA_SRC_B
+    CUDA_SRC_A, CUDA_SRC_B, CUDA_SRC_C = _cuda_parts
+CUDA_SRC = CUDA_SRC_A + CUDA_SRC_B + CUDA_SRC_C
 
 # ---------------------------------------------------------------------------
 # Batched-decode qualification helpers (cycle 3), split into
@@ -133,6 +129,34 @@ except ImportError:
         urllib.request.urlopen(_BATCH_SRC_URL, timeout=30).read().decode("utf-8"),
         globals(),
     )
+
+
+# ---------------------------------------------------------------------------
+# Split-out host modules (cycle 3/4), imported in repository mode or fetched
+# and executed in this namespace in Colab single-file mode.
+# ---------------------------------------------------------------------------
+try:
+    from whole_model_common import (
+        compare_logits, decode_token_pieces, detect_sm_arch, download_gguf,
+        gate_vs_reference, prefill, run_decode_k, select_k, sha256_file,
+    )
+    from whole_model_prefill import (
+        LEV_MAX_CHUNK, M_CANDIDATES, PREFILL_LENGTHS, PREFILL_OP,
+        CudaPrefillBackend, bind_prefill_entry_points, prefill_selftest,
+        qualify_prefill,
+    )
+except ImportError:
+    for _url in (
+        "https://raw.githubusercontent.com/dhihm/leviathan/main/"
+        "tools/cuda-prototype/whole_model_common.py",
+        "https://raw.githubusercontent.com/dhihm/leviathan/main/"
+        "tools/cuda-prototype/whole_model_prefill.py",
+    ):
+        print(f"[split-src] fetching {_url}", flush=True)
+        exec(
+            urllib.request.urlopen(_url, timeout=30).read().decode("utf-8"),
+            globals(),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -532,19 +556,6 @@ class LevModelDesc(ctypes.Structure):
 # ---------------------------------------------------------------------------
 # CUDA compilation & runtime wrapper
 # ---------------------------------------------------------------------------
-def detect_sm_arch() -> str:
-    try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        ).strip().splitlines()[0]
-        major, minor = out.split(".")
-        return f"sm_{major}{minor}"
-    except Exception:
-        return "sm_75"
-
-
 def compile_cuda_so(arch: Optional[str] = None) -> ctypes.CDLL:
     arch = arch or detect_sm_arch()
     tmp_dir = Path(tempfile.gettempdir()) / "lev_cuda_whole_model"
@@ -715,6 +726,9 @@ def compile_cuda_so(arch: Optional[str] = None) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_float),
     ]
     lib.lev_gate_up_bench.restype = ctypes.c_int
+
+    # Cycle 4 chunked-prefill entry points.
+    bind_prefill_entry_points(lib)
     return lib
 
 
@@ -1008,162 +1022,6 @@ class CudaModelRunner:
         for ptr in self.allocs:
             self.lib.lev_cuda_free(ptr)
         self.allocs.clear()
-
-
-# ---------------------------------------------------------------------------
-# Download & parity helpers
-# ---------------------------------------------------------------------------
-def download_gguf(repo: str, filename: str, cache_dir: Path) -> Path:
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    dst = cache_dir / filename
-    if dst.exists() and dst.stat().st_size > 0:
-        print(f"[gguf] using cached {dst} ({dst.stat().st_size / 1e6:.1f} MB)", flush=True)
-        return dst
-    url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
-    print(f"[gguf] downloading {url} -> {dst}", flush=True)
-    tmp = dst.with_suffix(".part")
-    urllib.request.urlretrieve(url, tmp)
-    tmp.rename(dst)
-    print(f"[gguf] downloaded {dst.stat().st_size / 1e6:.1f} MB", flush=True)
-    return dst
-
-
-def decode_token_pieces(reader: GGUFReader, token_ids: List[int]) -> str:
-    vocab = reader.meta.get("tokenizer.ggml.tokens")
-    if not vocab:
-        return " ".join(str(t) for t in token_ids)
-    pieces = []
-    for tid in token_ids:
-        if 0 <= tid < len(vocab):
-            pieces.append(vocab[tid].replace("Ġ", " ").replace("Ċ", "\n"))
-        else:
-            pieces.append(f"<{tid}>")
-    return "".join(pieces)
-
-
-def compare_logits(logits: np.ndarray, ref_logits: np.ndarray) -> Dict[str, Any]:
-    a = logits.astype(np.float64)
-    b = ref_logits.astype(np.float64)
-    cos = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
-    max_abs = float(np.max(np.abs(a - b)))
-    top1_a = int(np.argmax(a))
-    top1_b = int(np.argmax(b))
-    top5_a = set(np.argsort(a)[-5:].tolist())
-    top5_b = set(np.argsort(b)[-5:].tolist())
-    return {
-        "top1_match": top1_a == top1_b,
-        "top1_cuda": top1_a,
-        "top1_ref": top1_b,
-        "top5_overlap": len(top5_a & top5_b),
-        "cosine_sim": cos,
-        "max_abs_diff": max_abs,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Forge qualification: bounded K-step schedules, gate vs the K=1 oracle,
-# measured selection, and a reusable qualification manifest.
-# ---------------------------------------------------------------------------
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(8 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def prefill(runner: CudaModelRunner, prompt_tokens: List[int]) -> Tuple[int, int]:
-    """Run the prompt through the current session; return (next_tok, pos).
-
-    Works for any K: non-final prompt tokens are enqueued without a host sync
-    and the final token runs one single-step launch (never the K-step graph).
-    """
-    pos = 0
-    next_tok = prompt_tokens[0]
-    for i, tid in enumerate(prompt_tokens):
-        is_last = i == len(prompt_tokens) - 1
-        out_tok = runner.step(tid, pos, compute_logits=is_last)
-        if is_last:
-            next_tok = int(out_tok)
-        pos += 1
-    return next_tok, pos
-
-
-def run_decode_k(
-    runner: CudaModelRunner,
-    next_tok: int,
-    pos: int,
-    n_tokens: int,
-    reps: int = 1,
-) -> Dict[str, Any]:
-    """Greedy-decode n_tokens with the session's K-step graph; median over reps."""
-    k = runner.steps_per_launch
-    if k < 1 or n_tokens < k or n_tokens % k != 0:
-        raise ValueError(f"n_tokens={n_tokens} must be a multiple of K={k}")
-    calls = n_tokens // k
-    samples: List[float] = []
-    tokens: List[int] = []
-    logits: Optional[np.ndarray] = None
-    for _ in range(max(1, reps)):
-        p = pos
-        t = next_tok
-        toks: List[int] = []
-        t0 = time.perf_counter()
-        for _ in range(calls):
-            out = runner.step_k(t, p)
-            toks.extend(out)
-            t = out[-1]
-            p += k
-        samples.append(time.perf_counter() - t0)
-        if not tokens:
-            tokens = toks
-            logits = runner.read_logits()
-    return {
-        "k": k,
-        "tokens": tokens,
-        "logits": logits,
-        "samples_s": samples,
-        "median_s": statistics.median(samples),
-        "tok_s": n_tokens / statistics.median(samples),
-    }
-
-
-def gate_vs_reference(
-    tokens: List[int],
-    logits: Optional[np.ndarray],
-    ref_tokens: List[int],
-    ref_logits: Optional[np.ndarray],
-) -> Dict[str, Any]:
-    tokens_match = list(tokens) == list(ref_tokens)
-    max_abs: Optional[float] = None
-    exact: Optional[bool] = None
-    if logits is not None and ref_logits is not None:
-        max_abs = float(
-            np.max(
-                np.abs(
-                    np.asarray(logits, dtype=np.float64)
-                    - np.asarray(ref_logits, dtype=np.float64)
-                )
-            )
-        )
-        exact = max_abs == 0.0
-    # Token-stream equality is the primary oracle; logits are allowed a tiny
-    # bound for scheduling-induced last-bit differences.
-    passed = tokens_match and (max_abs is None or max_abs <= 1e-5)
-    return {
-        "pass": bool(passed),
-        "tokens_match": bool(tokens_match),
-        "logits_max_abs": max_abs,
-        "logits_exact": exact,
-    }
-
-
-def select_k(records: List[Dict[str, Any]]) -> int:
-    """Fastest candidate whose gate passed; K=1 is the recorded baseline."""
-    passing = [r for r in records if r.get("gate", {}).get("pass")]
-    if not passing:
-        return 1
-    return int(max(passing, key=lambda r: r["tok_s"])["k"])
 
 
 # ---------------------------------------------------------------------------
@@ -1841,14 +1699,16 @@ def manifest_identity_matches(
 def run_selftest() -> int:
     print("[selftest] running offline checks...")
 
-    # 1. CUDA source sync check: the concatenated split modules vs the two
-    #    .cu halves (whole_model.cu + whole_model2.cu).
+    # 1. CUDA source sync check: the concatenated split modules vs the three
+    #    .cu parts (whole_model.cu + whole_model2.cu + whole_model3.cu).
     if "__file__" in globals():
         cu_a = Path(__file__).with_name("whole_model.cu")
         cu_b = Path(__file__).with_name("whole_model2.cu")
-        if cu_a.exists() and cu_b.exists():
+        cu_c = Path(__file__).with_name("whole_model3.cu")
+        if cu_a.exists() and cu_b.exists() and cu_c.exists():
             disk_a = cu_a.read_text(encoding="utf-8")
             disk_b = cu_b.read_text(encoding="utf-8")
+            disk_c = cu_c.read_text(encoding="utf-8")
             assert CUDA_SRC_A == disk_a, (
                 "whole_model_cuda.py CUDA_SRC_A is out of sync with whole_model.cu"
             )
@@ -1856,13 +1716,18 @@ def run_selftest() -> int:
                 "whole_model_cuda2.py CUDA_SRC_B is out of sync with "
                 "whole_model2.cu"
             )
-            assert CUDA_SRC == disk_a + disk_b, (
+            assert CUDA_SRC_C == disk_c, (
+                "whole_model_cuda3.py CUDA_SRC_C is out of sync with "
+                "whole_model3.cu"
+            )
+            assert CUDA_SRC == disk_a + disk_b + disk_c, (
                 "concatenated CUDA_SRC is out of sync with "
-                "whole_model.cu + whole_model2.cu"
+                "whole_model.cu + whole_model2.cu + whole_model3.cu"
             )
             print(
-                "  [ok] whole_model_cuda.py + whole_model_cuda2.py match "
-                "whole_model.cu + whole_model2.cu"
+                "  [ok] whole_model_cuda.py + whole_model_cuda2.py + "
+                "whole_model_cuda3.py match whole_model.cu + whole_model2.cu "
+                "+ whole_model3.cu"
             )
 
     # 2. GGUF v3 binary roundtrip + Q4_0 nibble repack check
@@ -2071,7 +1936,7 @@ def run_selftest() -> int:
     print("  [ok] K-step qualification: gate rejects failed candidates; manifest identity roundtrip")
 
     # 4c. Cycle 2 kernel candidates: bounded set, ids, gate, selection, manifest
-    assert QUAL_SCHEMA == "lev-qualification-3"
+    assert QUAL_SCHEMA == "lev-qualification-4"
     mcands = matvec_candidate_set()
     gcands = gate_up_candidate_set()
     assert mcands and gcands
@@ -2417,7 +2282,18 @@ def run_selftest() -> int:
         batch_records=fake_batch, selected_b=2,
         batch_single={"per_seq_tok_s": [180.0, 179.0], "sequential_aggregate_tok_s": 360.0},
     )
+    man_b["prefill"] = {
+        "op": PREFILL_OP,
+        "candidates": [
+            {"m": 16, "length": 64, "tok_s": 500.0, "gate": {"pass": True}},
+            {"m": 32, "length": 64, "tok_s": 900.0, "gate": {"pass": True}},
+        ],
+        "lengths": [64],
+        "selected_m": 32,
+    }
     assert json.loads(json.dumps(man_b)) == man_b
+    assert man_b["prefill"]["selected_m"] == 32
+    assert man_b["prefill"]["op"] == PREFILL_OP
     assert man_b["batch"]["selected_b"] == 2
     assert man_b["batch"]["selected_aggregate_tok_s"] == 300.0
     assert man_b["selected"]["b"] == 2 and man_b["selected"]["aggregate_tok_s"] == 300.0
@@ -2486,7 +2362,9 @@ def run_selftest() -> int:
         fake_b, [10, 11, 12], n_tokens=4, b_candidates=(1, 2), k=1, reps=1
     )
     assert all(r["gate"]["pass"] for r in recs_b), recs_b
-    assert select_batch(recs_b) == 2
+    # The fake runner does no real work, so its wall-clock tok/s is noise:
+    # selection semantics are covered deterministically by fake_batch above.
+    assert select_batch(recs_b) in (1, 2), recs_b
     # Regression (2026-12-15 T4): reset must re-prefill each slot. Prompts are
     # [10,11,12] and [10,11,13]; every import into slot b must copy that
     # slot's own prompt KV, never the last-prefilled prompt's.
@@ -2505,6 +2383,27 @@ def run_selftest() -> int:
     assert [e["tokens_match"] for e in recs_bad[1]["gate"]["per_sequence"]] == [True, False]
     assert select_batch(recs_bad) == 1
     print("  [ok] Cycle 3 batched qualification flow on a fake runner (gate + selection)")
+
+    # 5d. Cycle 4 chunked prefill: bounded M set, prompt-end logits gate
+    #     (exact bitwise, else stated tolerance), measured selection, manifest
+    #     section and a fake-backend qualification flow.
+    _pm = _re.search(r"LEV_MAX_CHUNK\s*=\s*(\d+)", CUDA_SRC)
+    assert _pm and int(_pm.group(1)) == LEV_MAX_CHUNK, (
+        "CUDA LEV_MAX_CHUNK must match the Python-side bound"
+    )
+    for sym in (
+        "lev_prefill_create",
+        "lev_prefill_run",
+        "lev_prefill_run_chunk",
+        "lev_prefill_read_logits",
+        "lev_prefill_bench_samples",
+        "dp4a_gemm_rows",
+        "attn_prefill_chunk_quant",
+        "rope_and_kv_store_rows",
+        "swiglu_quant_f32_rows",
+    ):
+        assert sym in CUDA_SRC, f"cycle-4 symbol missing from CUDA source: {sym}"
+    prefill_selftest()
 
     print("[selftest] PASS")
     return 0
@@ -2592,6 +2491,26 @@ def main() -> int:
         default=int(os.environ.get("LEV_KERNEL_INNER", "20")),
         help="Back-to-back launches per timed kernel sample",
     )
+    ap.add_argument(
+        "--m-candidates", type=str,
+        default=os.environ.get("LEV_M_CANDIDATES", "16,32,64"),
+        help="Comma-separated bounded prefill chunk candidates",
+    )
+    ap.add_argument(
+        "--prefill-lengths", type=str,
+        default=os.environ.get("LEV_PREFILL_LENGTHS", "64,512,2048"),
+        help="Prompt lengths for the prefill qualification",
+    )
+    ap.add_argument(
+        "--prefill-reps", type=int,
+        default=int(os.environ.get("LEV_PREFILL_REPS", "2")),
+        help="Timed repetitions per prefill candidate",
+    )
+    ap.add_argument(
+        "--no-prefill-qualify", action="store_true",
+        default=os.environ.get("LEV_NO_PREFILL_QUALIFY") == "1",
+        help="Skip the chunked-prefill qualification",
+    )
     args = ap.parse_known_args()[0]
 
     if args.selftest:
@@ -2609,6 +2528,16 @@ def main() -> int:
         raise SystemExit(f"invalid B candidates (expected 1,2,4,8): {b_candidates}")
     if len(set(b_candidates)) != len(b_candidates):
         raise SystemExit(f"duplicate B candidates: {b_candidates}")
+    m_candidates = tuple(int(x) for x in args.m_candidates.split(",") if x.strip())
+    if not m_candidates or any(m < 1 or m > LEV_MAX_CHUNK for m in m_candidates):
+        raise SystemExit(f"invalid M candidates: {m_candidates}")
+    if len(set(m_candidates)) != len(m_candidates):
+        raise SystemExit(f"duplicate M candidates: {m_candidates}")
+    prefill_lengths = tuple(
+        int(x) for x in args.prefill_lengths.split(",") if x.strip()
+    )
+    if not prefill_lengths or any(x < 1 for x in prefill_lengths):
+        raise SystemExit(f"invalid prefill lengths: {prefill_lengths}")
 
     gguf_path = (
         Path(args.gguf)
@@ -2625,10 +2554,13 @@ def main() -> int:
 
     t0 = time.perf_counter()
     reader = GGUFReader(gguf_path)
+    max_seq = args.max_seq
+    if not args.no_prefill_qualify:
+        max_seq = max(max_seq, max(prefill_lengths) + 8)
     runner = CudaModelRunner(
         lib,
         reader,
-        max_seq=args.max_seq,
+        max_seq=max_seq,
         use_graph=not args.no_graph,
         scales_f16=not args.fp32_scales,
     )
@@ -2686,6 +2618,8 @@ def main() -> int:
         except Exception as exc:
             print(f"[qualify] could not read manifest ({exc}); requalifying", flush=True)
 
+    prefill_section: Optional[Dict[str, Any]] = None
+    selected_prefill_m = 0
     records: List[Dict[str, Any]] = []
     kernels: Optional[Dict[str, Any]] = None
     kernel_e2e: Optional[Dict[str, Any]] = None
@@ -2706,6 +2640,9 @@ def main() -> int:
             batch_records = manifest["batch"]["candidates"]
             batch_single = manifest["batch"].get("single_stream") or {}
             selected_b = int(manifest["batch"].get("selected_b", 1))
+        if manifest is not None and manifest.get("prefill"):
+            prefill_section = manifest["prefill"]
+            selected_prefill_m = int(prefill_section.get("selected_m") or 0)
         print(f"[qualify] forced K={selected_k}", flush=True)
     elif manifest is not None:
         selected_k = int(manifest["selected"]["k"])
@@ -2715,6 +2652,9 @@ def main() -> int:
             batch_records = manifest["batch"]["candidates"]
             batch_single = manifest["batch"].get("single_stream") or {}
             selected_b = int(manifest["batch"].get("selected_b", 1))
+        if manifest.get("prefill"):
+            prefill_section = manifest["prefill"]
+            selected_prefill_m = int(prefill_section.get("selected_m") or 0)
         if (manifest.get("kernels") or {}).get("buckets") and e2e.get("pass"):
             kernels = manifest["kernels"]
             kernel_e2e = e2e
@@ -2757,11 +2697,20 @@ def main() -> int:
                 b_candidates, selected_k, args.qualify_reps, runner.vocab_size,
             )
             selected_b = select_batch(batch_records)
+        if not args.no_prefill_qualify:
+            prefill_section = qualify_prefill(
+                runner, prompt_tokens, prefill_lengths, m_candidates,
+                reps=args.prefill_reps,
+            )
+            selected_prefill_m = int(prefill_section["selected_m"])
         manifest = build_manifest(
             records, selected_k, identity, gpu_name, arch, prompt_tokens,
             args.qualify_tokens, kernels, kernel_e2e,
             batch_records, selected_b, batch_single,
         )
+        if prefill_section is not None:
+            manifest["prefill"] = prefill_section
+            manifest["selected"]["prefill_m"] = selected_prefill_m
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_path.write_text(json.dumps(manifest, indent=2))
         print("MANIFEST_JSON_BEGIN", flush=True)
@@ -2785,6 +2734,14 @@ def main() -> int:
             f"[kernel] end-to-end: {'pass' if kernel_e2e['pass'] else 'FAIL'} "
             f"tokens_match={kernel_e2e['tokens_match']} "
             f"logits_max_abs={kernel_e2e['logits_max_abs']}",
+            flush=True,
+        )
+    if prefill_section is not None:
+        sel_m = int(prefill_section.get("selected_m") or 0)
+        print(
+            f"[prefill] sealed selection: M={sel_m if sel_m else 'token-by-token'} "
+            f"({len(prefill_section.get('candidates', []))} candidates over "
+            f"lengths {prefill_section.get('lengths')})",
             flush=True,
         )
 
@@ -2818,8 +2775,20 @@ def main() -> int:
     # prompt state before the timed run. The session is always recreated so the
     # selected kernel schedule (LevModelDesc.sched) is baked into the graph.
     runner.create_session(selected_k)
-    next_tok, pos = prefill(runner, prompt_tokens)
-    first_logits = runner.read_logits()
+    prefill_backend = None
+    if selected_prefill_m:
+        prefill_backend = CudaPrefillBackend(runner)
+        prefill_backend.create(LEV_MAX_CHUNK)
+        next_tok, pos = prefill_backend.run(prompt_tokens, selected_prefill_m)
+        first_logits = prefill_backend.read_logits()
+        print(
+            f"[prefill] chunked M={selected_prefill_m}: {len(prompt_tokens)} "
+            "prompt tokens in one weight pass per chunk",
+            flush=True,
+        )
+    else:
+        next_tok, pos = prefill(runner, prompt_tokens)
+        first_logits = runner.read_logits()
     print(
         f"[session] cuda_graph={'ON' if runner.graph_active else 'OFF'} "
         f"scales={'fp16' if runner.scales_f16 else 'fp32'} K={selected_k}",
@@ -2904,6 +2873,8 @@ def main() -> int:
                 f"{decode_token_pieces(reader, [next_toks[b]] + batch_final['tokens_per_seq'][b])!r}",
                 flush=True,
             )
+    if prefill_backend is not None:
+        prefill_backend.close()
     runner.close()
     return 0
 
