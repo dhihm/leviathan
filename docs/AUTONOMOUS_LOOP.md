@@ -1,8 +1,8 @@
 # Autonomous improvement loop
 
-Status: active design; cycles 1-3 implemented and offline-verified (multi-step
-graph qualification, per-shape kernel candidates, batched decode); T4
-measurements pending (see §9-11).
+Status: active design; cycles 1-4 implemented and offline-verified (multi-step
+graph qualification, per-shape kernel candidates, batched decode, chunked
+prefill); T4 measurements pending (see §9-12).
 
 This document defines how Leviathan improves itself against open-source inference
 engines without an agent in the runtime path. It is the operating contract for
@@ -118,7 +118,7 @@ the metric that matters for the current claim (decode tok/s unless stated).
 | 1 | **Multi-token CUDA graph**: replay K decode steps per host launch, K in {1,2,4,8}, selected per context bucket | bounded candidates; correctness gate vs K=1 oracle (token-exact + logits <= 1e-5); measured selection; qualification manifest | 3-25% decode (per-token host cost is paid 1/K as often; ~0 if the K=1 path already hides it) | 1 cycle | exact greedy token stream vs K=1; logits max abs; median of >=3 runs; manifest | llama.cpp 137.7 tok/s; prior Leviathan 159.5 | **cycle 1 implemented**; T4 measurement pending |
 | 2 | **Per-shape kernel candidates** for `q4_matvec` and `q4_gate_up_swiglu`: rows/warp R in {2,4,8,16}, group unroll U in {1,2,4}, warps/block NW in {4,8,16} | catalog ops; bounded candidates; bit-exact gate vs baseline variant; measured selection per (op, m, k) bucket; manifest | 5-15% decode (bandwidth/latency hiding on 76% of weight traffic) | 1 cycle | bitwise output buffers vs baseline on GPU; end-to-end decode; manifest | llama.cpp | **cycle 2 implemented**; T4 measurement pending |
 | 3 | **Batched decode** B in {2,4,8}: one weight pass serves B sequences | batched op variant; gate vs B=1 per-sequence outputs; measured selection per batch bucket | 2-4x aggregate tok/s at B=8 | 2 cycles | per-sequence token parity vs B=1; aggregate tok/s; TTFT | llama.cpp `-np` | **cycle 3 implemented**; T4 measurement pending |
-| 4 | **Chunked prefill** M in {16,32,64}: batched prompt projection instead of token-by-token prefill | prefill catalog op; gate vs token-by-token logits at prompt end; measured selection of M | 3-10x prefill | 2 cycles | prompt-end logits parity; prefill tok/s at 64/512/2048 | llama.cpp prefill | planned |
+| 4 | **Chunked prefill** M in {16,32,64}: batched prompt projection instead of token-by-token prefill | `q4_prefill_chunk` catalog op; gate vs token-by-token logits at prompt end; measured selection of M | 3-10x prefill (expected; measured value is the cycle result) | 1 cycle | prompt-end logits parity (bitwise, else stated tolerance); prefill tok/s at 64/512/2048 | llama.cpp prefill (measured separately) | **cycle 4 implemented**; T4 measurement pending |
 | 5 | **Q4_K_M weights**: same-quant comparison with llama.cpp's default | `q4k_matvec` op; gate vs FP32 dequant oracle; measured selection | credibility (same quant); speed +/-5% | 2 cycles | logits vs dequant oracle; decode tok/s | llama.cpp Q4_K_M | planned |
 | 6 | **Q8_0 weights**: accuracy-first variant | `q8_matvec` op; gate vs dequant oracle | accuracy at ~2x traffic; decode -20-30% | 1-2 cycles | logits parity; decode tok/s | llama.cpp Q8_0 | planned |
 | 7 | **Native Q6_K lm_head**: stop dequant->requant to Q4 (cosine 0.99684 today) | `q6k_matvec` op; gate vs Q6_K dequant oracle | exact lm_head numerics; speed +/-3% | 1 cycle | logits parity vs Q6_K oracle; decode tok/s | llama.cpp Q6_K | planned |
@@ -128,9 +128,10 @@ the metric that matters for the current claim (decode tok/s unless stated).
 | 11 | **Continuous batching / serving** | scheduler candidate; gate vs sequential outputs; measured selection | 2-5x throughput at concurrency | 3 cycles | per-request token parity; TTFT; tok/s at 1/8/32 | llama-server | planned |
 | 12 | **Long-context attention** (paged KV, split-KV) | attention op variants; gate vs dense attention oracle | 2-5x at >=4k context | 3 cycles | logits parity vs dense; tok/s vs context | llama.cpp | planned |
 
-Items 2-4 are the next three cycles in that order: they are the highest
+Items 2-4 were the next three cycles in that order: they are the highest
 expected-gain items that can be gated without a tolerance, and they reuse the
-manifest harness built in cycle 1.
+manifest harness built in cycle 1. Cycles 2-4 are implemented (§10-12); item 5
+(Q4_K_M weights) is next once the T4 runs are recorded.
 
 Why #1 ranks above #2 despite a similar gain range: #1 changes only the launch
 schedule, so its math is bit-identical by construction and its gate is
@@ -573,7 +574,133 @@ GPU and no network egress. The prepared issue report is in
 execute the command above, paste the manifest into the evidence directory, file
 the issue, and then start backlog #4 (chunked prefill).
 
-## 12. Risks and mitigations
+## 12. Cycle 4 record: chunked prefill
+
+**Implemented item:** backlog #4. A prompt chunk of M token rows is projected
+through every weight matrix in one pass instead of M sequential decode steps.
+M is a bounded candidate set, gated against token-by-token prefill and measured
+on prefill tok/s per prompt length bucket.
+
+Catalog op: `q4_prefill_chunk`. Bounded candidates: M in {16, 32, 64} chunk
+rows, selected per prompt length bucket (64 / 512 / 2048) and overall.
+
+Changes:
+
+- `tools/cuda-prototype/whole_model3.cu` (new, concatenated after
+  `whole_model2.cu`; mirrored byte-for-byte in `whole_model_cuda3.py`)
+  - `dp4a_gemm_rows<R, MT, NWROW, F16SC>`: the chunk projection GEMM. One warp
+    owns R=8 output rows x MT=4 token columns; the 32 lanes still stride the K
+    groups (`g = lane, lane+32, ...`) and still reduce with the same 32-lane
+    butterfly as `lev_dot_rows`/`lev_store_rows`, so the weight for (row, g) is
+    loaded once and reused by all four columns while the per-element
+    accumulation order stays the decode order. A block is 8 warps = (2 x 4)
+    warps, i.e. a 16 x 16 output tile, and the grid is
+    `(ceil(m/16), ceil(M/16))`.
+  - `embed_q4_0_rows`, `rope_and_kv_store_rows`,
+    `attn_prefill_chunk_quant`, `swiglu_quant_f32_rows`: the verified decode
+    kernels applied row-for-row. Attention keeps the decode kernel's sequential
+    online-softmax loop over `t = 0..pos`, so chunk row `i` at position
+    `pos0+i` sees the same keys in the same order and applies the same
+    `m/l/acc` update as a decode step there.
+  - `LevPrefillCtx` plus entry points `lev_prefill_create`, `_destroy`,
+    `_run`, `_run_chunk`, `_read_logits`, `_sync`, `_bench_samples`. The whole
+    prompt is staged into a device array once per `lev_prefill_run`, so no H2D
+    copy can race with a chunk that is still running; the per-chunk launches
+    only read the device array.
+- `tools/cuda-prototype/whole_model_prefill.py` (new)
+  - `M_CANDIDATES` / `PREFILL_LENGTHS` bounded sets, `prefill_prompt_tokens`,
+    `prefill_gate_result` (exact bitwise first, stated tolerance second),
+    `select_prefill_m` (per-bucket fastest passing candidate; overall winner
+    must pass every bucket, ranked by geometric-mean prefill tok/s),
+    `prefill_manifest_section`, `qualify_prefill`, `CudaPrefillBackend`,
+    `bind_prefill_entry_points` and `prefill_selftest`.
+- `tools/cuda-prototype/whole_model.py`
+  - `QUAL_SCHEMA = "lev-qualification-4"`, a `prefill` manifest section plus
+    `selected.prefill_m`, the new knobs (`--m-candidates`,
+    `--prefill-lengths`, `--prefill-reps`, `--no-prefill-qualify` and the
+    matching `LEV_*` environment variables), `max_seq` widened to the longest
+    qualified prompt, and the demo prefill switched to the selected chunk size.
+  - The host helpers (`prefill`, `run_decode_k`, `gate_vs_reference`,
+    `select_k`, `download_gguf`, `decode_token_pieces`, `compare_logits`,
+    `sha256_file`, `detect_sm_arch`) moved to `whole_model_common.py` so every
+    file stays under 120 KB.
+- Selftest extended: the three-part CUDA source sync, the cycle-4 symbol
+  coverage, the bounded-M set, the exact/tolerance gate semantics, the
+  per-bucket and overall selection, the manifest section roundtrip, and a
+  fake-backend qualification flow where a corrupted candidate is rejected.
+
+Numerical contract: the chunked path is bit-exact with token-by-token prefill
+by construction. The gate states it explicitly - `mode: exact` when the
+prompt-end logits are bitwise equal, `mode: tolerance` when they differ only
+within the stated `1e-5` bound (which would indicate a codegen difference in
+FMA contraction, not a math change), and `mode: failed` otherwise.
+
+Offline verification (this repository, no GPU):
+
+```
+$ python3 tools/cuda-prototype/whole_model.py --selftest
+[selftest] running offline checks...
+  [ok] whole_model_cuda.py + whole_model_cuda2.py + whole_model_cuda3.py match whole_model.cu + whole_model2.cu + whole_model3.cu
+  [ok] GGUF v3 parser + Q4_0 split-half -> even/odd repack exact (fp16 & fp32 scales)
+  [ok] Q6_K dequant exact + lev Q4 repack verified (cos=0.99684)
+  [ok] RMSNorm / SwiGLU math checks passed
+  [ok] K-step qualification: gate rejects failed candidates; manifest identity roundtrip
+  [ok] Cycle 2 kernel candidates: bounded set, bit-exact gate, selection, manifest
+  [ok] Cycle 3 batched-decode symbols and dispatch coverage
+  [ok] Cycle 2 kernel qualification flow on a fake lib (gate, timing, selection)
+  [ok] K-step qualification flow on a fake runner (session switching + gate plumbing)
+  [ok] Cycle 3 batched decode: bounded B set, per-sequence gate, selection, manifest
+  [ok] Cycle 3 batched qualification flow on a fake runner (gate + selection)
+  [ok] Cycle 4 chunked prefill: bounded M set, logits gate, selection, manifest
+  [ok] Cycle 4 chunked prefill qualification flow on a fake backend (gate + selection)
+[selftest] PASS
+```
+
+The single-file (Colab) bootstrap path is verified offline too: a harness that
+serves the split modules over a fake `urllib` runs `whole_model.py` alone and
+passes the same selftest. That check caught a real standalone-mode bug during
+development (both split modules defined `_host()`, and in single-file mode they
+share one namespace).
+
+The same host-side `g++ -fsyntax-only` stub pass over the concatenated CUDA
+source also passes; kernel launch syntax and device semantics are what the
+Colab run validates.
+
+Colab-ready single-file run (auto-qualifies kernels, K, B and M on a fresh VM,
+writes the manifest, then decodes single-stream and batched):
+
+```bash
+colab run --gpu T4 --timeout 0 tools/cuda-prototype/whole_model.py
+# or, on an existing session:
+colab exec --timeout 0 -f tools/cuda-prototype/whole_model.py
+
+# Prefill qualification only (skip the kernel sweep):
+colab run --gpu T4 --timeout 0 --env LEV_NO_KERNEL_QUALIFY=1 \
+  tools/cuda-prototype/whole_model.py
+```
+
+Expected result: prefill is currently token-by-token through the decode
+session, so its throughput is bounded by the decode step (~190 tok/s at the
+64-token bucket). The chunked path pays one weight pass per chunk instead of
+per token, so the gain should grow with M; the manifest records every M
+candidate, the token-by-token baseline and the gate result in the same run.
+The exact numbers are measurements, not claims. One structural expectation is
+worth stating before the run: the chunk attention kernel still walks the KV
+cache once per (query row, head), so at 2048 prompt tokens the attention KV
+re-reads (L2-resident, but repeated per chunk) should become the dominant term
+and the prefill gain should shrink relative to the 64-token bucket. If the
+manifest shows that, it is a measurement that re-ranks long-context attention
+(backlog #12) above the remaining quantization items - not a reason to tune the
+chunk size further.
+
+**Honest status of cycle 4:** implementation and offline verification are
+complete. The T4 measurement is pending because this authoring sandbox has no
+GPU and no network egress. The prepared issue report is in
+`docs/evidence/cycle4-chunked-prefill/issue-report.md`; the next session should
+execute the command above, paste the manifest into the evidence directory, file
+the issue, and then start backlog #5 (Q4_K_M weights).
+
+## 13. Risks and mitigations
 
 | Risk | Mitigation |
 | :-- | :-- |
@@ -583,6 +710,9 @@ the issue, and then start backlog #4 (chunked prefill).
 | Batched decode diverges for one sequence (a batched kernel bug) | The gate is token-exact for every sequence against its B=1 oracle + logits <= 1e-5; a divergence rejects the candidate. |
 | Batched decode is launch/latency-bound, so B=8 barely beats B=1 in aggregate | The manifest records per-B aggregate and per-sequence tok/s next to the single-stream baseline; the cycle is then reported as a negative result and the loop re-ranks. |
 | Rival batched aggregate is unavailable in the run | Record llama.cpp's single-stream number, mark the batched aggregate as measured separately (`llama-bench -np`), and never infer it from the single-stream number. |
+| Chunked prefill logits drift from token-by-token prefill (a GEMM bug or an FMA-contraction difference) | The gate states the mode: `exact` on bitwise-equal logits, `tolerance` within the stated `1e-5`, `failed` otherwise; a failed candidate is never timed. |
+| Chunked prefill is slower than token-by-token at small M (weight pass per chunk not amortized) | M=16/32/64 are all measured next to the token-by-token baseline in the same run; selection falls back to token-by-token (`selected_m = 0`) when no candidate passes the gate, and the negative result is still reported. |
+| Rival prefill number unavailable | Record llama.cpp prefill as measured separately (`llama-bench -p 64/512/2048` on the same machine); never infer it from the decode number. |
 | Rival measurement drift | Interleave A/B/A/B where possible; repeat rival before and after; record clocks/temperature. |
 | Colab quota or T4 unavailability | The loop stops after 3 blocked cycles and records the blocker; no unmeasured claim is filed. |
 | Quantization confound | State the quant in every table row; compare like with like. |
