@@ -1,0 +1,7 @@
+[q4km] whole-model binding: 168 native Q4_K tensors, sealed R=4, fallback={'Q4_K': 1, 'Q6_K': 28}
+[q4km] labeled fallback: Q4_K token_embd/output dequant->lev-Q4_0 requant token_embd.weight [151936x1536] (approximation; not native Q4_K)
+[q4km] real-weight q4k_matvec gate: pass (4 shapes)
+[qualify] selected K=1: 69.5 tok/s
+[decode] output: ' Paris. The capital of France is also the capital of which country?\nThe capital of France is Paris. The capital of France is also the capital of France. There is no other country that is the capital of France. The capital of France is the city of Paris, located in the country of France. Therefore, the answer'
+[bench] 64 tokens in 0.936s -> 68.4 tok/s (Q4_K_M; llama.cpp Q4_K_M is not measured in this run)
+[q4km] token-stream sanity: pass (tokens=65, distinct=23, printable=252)

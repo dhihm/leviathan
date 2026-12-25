@@ -1,10 +1,10 @@
-"""CUDA source for the standalone whole-model decode driver (part A of 2).
+"""CUDA source for the standalone whole-model decode driver (part A of 4).
 
 Split out of whole_model.py so each file stays small enough to push through the
-GitHub API. Kept byte-for-byte identical to the first half of whole_model.cu
-(device kernels, batched kernels and model structs); whole_model.py
-concatenates CUDA_SRC_A + CUDA_SRC_B and --selftest verifies the sync against
-whole_model.cu + whole_model2.cu.
+GitHub API. Kept byte-for-byte identical to whole_model.cu (device kernels,
+batched kernels and model structs); whole_model.py concatenates CUDA_SRC_A +
+CUDA_SRC_B + CUDA_SRC_C + CUDA_SRC_D and --selftest verifies the sync against
+whole_model.cu + whole_model2.cu + whole_model3.cu + whole_model4.cu.
 """
 
 CUDA_SRC_A = r"""// Standalone CUDA whole-model decode kernels for Leviathan's CUDA provider slice.
@@ -1022,6 +1022,66 @@ extern "C" __global__ void rmsnorm_quant_f32(
     }
 }
 
+// Cycle 6: Q4_K whole-model binding needs the fp32 RMSNorm output as well as
+// the int8 quantized copy, because the cycle-5 q4k_matvec kernel consumes
+// fp32 activations. This variant is used only when a layer has a native Q4_K
+// projection; the Q4_0-only path keeps calling rmsnorm_quant_f32 above, so
+// its kernel and launch sequence are unchanged.
+extern "C" __global__ void rmsnorm_quant_f32_xn(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    int32_t* __restrict__ qxe,
+    int32_t* __restrict__ qxo,
+    float* __restrict__ sx,
+    int32_t* __restrict__ sumq,
+    float* __restrict__ xn,
+    int32_t n,
+    float eps
+) {
+    __shared__ float warp_sums[8];
+    __shared__ int8_t s_q[8][32];
+
+    int tid = (int)threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+
+    float sum_sq = 0.0f;
+    for (int i = tid; i < n; i += 256) {
+        float v = x[i];
+        sum_sq += v * v;
+    }
+
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        sum_sq += __shfl_down_sync(0xffffffffu, sum_sq, o);
+    }
+    if (lane == 0) {
+        warp_sums[wid] = sum_sq;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        float v = (lane < 8) ? warp_sums[lane] : 0.0f;
+        #pragma unroll
+        for (int o = 4; o > 0; o >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, o);
+        }
+        if (lane == 0) {
+            warp_sums[0] = rsqrtf(v / (float)n + eps);
+        }
+    }
+    __syncthreads();
+
+    float inv_rms = warp_sums[0];
+    int num_groups = n >> 5;
+    for (int g = wid; g < num_groups; g += 8) {
+        int i = g * 32 + lane;
+        float val = x[i] * inv_rms * weight[i];
+        xn[i] = val;
+        warp_quantize_group32(val, lane, g, s_q[wid], qxe, qxo, sx, sumq);
+    }
+}
+
 // NeoX half-split RoPE on Q & K + FP16 KV-cache append.
 // inv_freq[] is precomputed once; pos is read from d_step_params[1].
 extern "C" __global__ void rope_and_kv_store(
@@ -1165,6 +1225,104 @@ extern "C" __global__ void attn_decode_gqa_quant(
     }
 }
 
+// Cycle 6 fix: fused attention that also materializes the fp32 output.
+//
+// attn_decode_gqa_quant above writes only the int8 quantized activation when
+// fuse_quant != 0 (the Q4_0 attn_output consumes the quantized copy), so on
+// the fused path (head_dim % 32 == 0, the Qwen case) the fp32 `out_fallback`
+// buffer is never written. A native Q4_K attn_output weight instead consumes
+// fp32 activations through lev_launch_q4k_matvec; the cycle-5 op-level gate
+// fed the kernel an fp32 x from the host and could not see this wiring gap,
+// and the result was a decode driven by uninitialized/stale attention output.
+// This variant always writes out_fallback (the exact fp32 attention result)
+// and additionally quantizes when fuse_quant != 0, so a native Q4_K Wo gets
+// the same fp32 values while the Q4_0 path's quantized buffers are unchanged.
+extern "C" __global__ void attn_decode_gqa_quant_f32(
+    const float* __restrict__ q,
+    const __half* __restrict__ k_cache_layer,
+    const __half* __restrict__ v_cache_layer,
+    float* __restrict__ out_fallback,
+    int32_t* __restrict__ qxe,
+    int32_t* __restrict__ qxo,
+    float* __restrict__ sx,
+    int32_t* __restrict__ sumq,
+    const int32_t* __restrict__ step_params,
+    int32_t seq_len_fallback,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t fuse_quant
+) {
+    int qh = (int)blockIdx.x;
+    if (qh >= n_heads) {
+        return;
+    }
+    int d = (int)threadIdx.x;
+    int lane = d & 31;
+    int wid = d >> 5;
+    int num_warps = (int)blockDim.x >> 5;
+
+    __shared__ float warp_sums[8];
+    __shared__ float s_score;
+    __shared__ int8_t s_q[8][32];
+
+    int32_t seq_len = (step_params != nullptr) ? (step_params[1] + 1) : seq_len_fallback;
+    int gqa_ratio = n_heads / n_kv_heads;
+    int kvh = qh / gqa_ratio;
+    float q_val = q[qh * head_dim + d];
+    float inv_sqrt_hd = rsqrtf((float)head_dim);
+
+    size_t kv_token_stride = (size_t)n_kv_heads * (size_t)head_dim;
+    size_t kv_head_off = (size_t)kvh * (size_t)head_dim + (size_t)d;
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float acc = 0.0f;
+
+    for (int t = 0; t < seq_len; ++t) {
+        size_t off = (size_t)t * kv_token_stride + kv_head_off;
+        float prod = q_val * __half2float(k_cache_layer[off]);
+
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            prod += __shfl_down_sync(0xffffffffu, prod, o);
+        }
+        if (lane == 0) {
+            warp_sums[wid] = prod;
+        }
+        __syncthreads();
+
+        if (wid == 0) {
+            float v = (lane < num_warps) ? warp_sums[lane] : 0.0f;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+                v += __shfl_down_sync(0xffffffffu, v, o);
+            }
+            if (lane == 0) {
+                s_score = v * inv_sqrt_hd;
+            }
+        }
+        __syncthreads();
+
+        float score = s_score;
+        float new_m = fmaxf(m, score);
+        float exp_old = expf(m - new_m);
+        float exp_cur = expf(score - new_m);
+        l = l * exp_old + exp_cur;
+        acc = acc * exp_old + exp_cur * __half2float(v_cache_layer[off]);
+        m = new_m;
+    }
+
+    float out_val = acc / l;
+    // Always materialize the fp32 attention output: a native Q4_K
+    // attn_output consumes fp32 activations.
+    out_fallback[qh * head_dim + d] = out_val;
+    if (fuse_quant != 0) {
+        int g = ((qh * head_dim) >> 5) + wid;
+        warp_quantize_group32(out_val, lane, g, s_q[wid], qxe, qxo, sx, sumq);
+    }
+}
+
 // SwiGLU + warp-parallel quant (legacy non-fused path).
 extern "C" __global__ void swiglu_quant_f32(
     const float* __restrict__ gate,
@@ -1188,6 +1346,24 @@ extern "C" __global__ void swiglu_quant_f32(
     float uv = up[i];
     float val = (gv / (1.0f + expf(-gv))) * uv;
     warp_quantize_group32(val, lane, g, s_q[wid], qxe, qxo, sx, sumq);
+}
+
+// Cycle 6: SwiGLU into an fp32 activation buffer, used when a native Q4_K
+// ffn_down weight consumes fp32 activations. The Q4_0 down path keeps the
+// fused swiglu_quant_f32 above.
+extern "C" __global__ void swiglu_f32(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ act,
+    int32_t num_groups
+) {
+    int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= num_groups * 32) {
+        return;
+    }
+    float gv = gate[idx];
+    float uv = up[idx];
+    act[idx] = (gv / (1.0f + expf(-gv))) * uv;
 }
 
 // Standalone single-block argmax (legacy path).
@@ -2055,6 +2231,19 @@ struct LevLayerWeights {
     const void* wup_sc;
     const void* wdown_pw;
     const void* wdown_sc;
+
+    // Cycle 6: native GGML block_q4_K weights (144 B per 256 weights). A
+    // non-null pointer selects the cycle-5 q4k_matvec kernel for that
+    // projection; the matching *_pw / *_sc pair must then be null. A null
+    // pointer keeps the Q4_0 / Q6_K->Q4_0 requant path. Exactly one of the
+    // two bindings is active per projection.
+    const void* wq_q4k;
+    const void* wk_q4k;
+    const void* wv_q4k;
+    const void* wo_q4k;
+    const void* wgate_q4k;
+    const void* wup_q4k;
+    const void* wdown_q4k;
 };
 
 // Cycle 2: per-shape kernel schedule baked into the decode session.
@@ -2113,6 +2302,15 @@ struct LevModelDesc {
 
     // Cycle 2 kernel candidates selected by the qualification harness.
     LevKernelSched sched;
+
+    // Cycle 6: native Q4_K_M whole-model binding.
+    float* ffn_act;            // [intermediate_size] fp32 SwiGLU output
+    int32_t q4k_mode;          // 1: at least one native block_q4_K weight
+    int32_t q4k_rows_per_warp; // sealed q4k_matvec R (4 after cycle 5)
+    // Cycle 7: 0 = fp32 activations (sealed cycle-5 kernel), 1 = int8
+    // activation dp4a (the cycle-7 candidate). Set from the measured
+    // q4k_matvec selection; the decode graph dispatches on it.
+    int32_t q4k_variant;
 };
 
 """

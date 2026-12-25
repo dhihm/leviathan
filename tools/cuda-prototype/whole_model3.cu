@@ -569,6 +569,12 @@ int lev_prefill_create(
     if (m == nullptr || out_ctx == nullptr || m->layers == nullptr || m->n_layers <= 0) {
         return (int)cudaErrorInvalidValue;
     }
+    // Cycle 6: the chunked-prefill GEMM path is Q4_0-only. A Q4_K_M model
+    // must prefill token-by-token through the decode session; fail loudly
+    // instead of silently running Q4_K weights through the Q4_0 GEMM.
+    if (m->q4k_mode != 0) {
+        return (int)cudaErrorInvalidValue;
+    }
     if (max_m < 1 || max_m > LEV_MAX_CHUNK) {
         return (int)cudaErrorInvalidValue;
     }

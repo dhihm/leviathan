@@ -1,12 +1,78 @@
-"""CUDA source for the standalone whole-model decode driver (part B of 2).
+"""CUDA source for the standalone whole-model decode driver (part B of 4).
 
-Second half of whole_model.cu (launch helpers, decode sessions and the extern
-"C" host API). Kept byte-for-byte identical to whole_model2.cu; whole_model.py
-concatenates CUDA_SRC_A + CUDA_SRC_B and --selftest verifies the sync against
-whole_model.cu + whole_model2.cu.
+Second part of the CUDA source (launch helpers, decode sessions and the extern
+"C" host API; cycle 7 adds the q4k_variant-aware native Q4_K dispatch).
+Kept byte-for-byte identical to whole_model2.cu; whole_model.py
+concatenates all four parts and --selftest verifies the sync against the four
+canonical .cu files.
 """
 
-CUDA_SRC_B = r"""static inline void launch_quant_x(
+CUDA_SRC_B = r"""// Cycle 6: defined in whole_model4.cu (after the q4k_matvec_rows template).
+// The decode graph calls it directly on the session stream; the op-level
+// entry points above keep their memset+sync semantics.
+int lev_launch_q4k_matvec(
+    const void* w,
+    const float* x,
+    float* y,
+    int32_t m,
+    int32_t k,
+    int32_t rows_per_warp,
+    const float* bias,
+    int32_t add_to_y,
+    cudaStream_t stream
+);
+
+// Cycle 7: int8 activation-quantized dp4a launcher, also defined in
+// whole_model4.cu (after the q4k_matvec_rows template). The decode graph
+// dispatches on LevModelDesc.q4k_variant.
+int lev_launch_q4k_matvec_dp4a(
+    const void* w,
+    const int32_t* qxe,
+    const int32_t* qxo,
+    const float* sx,
+    const int32_t* sumq,
+    float* y,
+    int32_t m,
+    int32_t k,
+    int32_t rows_per_warp,
+    const float* bias,
+    int32_t add_to_y,
+    cudaStream_t stream
+);
+
+// Variant-aware native Q4_K launch. q4k_variant 0 = fp32 activations (the
+// sealed cycle-5 kernel), 1 = int8 activations (the cycle-7 dp4a candidate).
+// The fp32 pointer is ignored by the dp4a variant; the int8 buffers are
+// ignored by the fp32 variant. This keeps every call site a single line and
+// makes the variant selection explicit at the dispatch site.
+static inline void lev_launch_q4k_site(
+    int32_t variant,
+    const void* w,
+    const float* x_fp32,
+    const int32_t* qxe,
+    const int32_t* qxo,
+    const float* sx,
+    const int32_t* sumq,
+    float* y,
+    int32_t m,
+    int32_t k,
+    int32_t r,
+    const float* bias,
+    int32_t add_to_y,
+    cudaStream_t stream
+) {
+    if (variant != 0) {
+        lev_launch_q4k_matvec_dp4a(
+            w, qxe, qxo, sx, sumq, y, m, k, r, bias, add_to_y, stream
+        );
+    } else {
+        lev_launch_q4k_matvec(
+            w, x_fp32, y, m, k, r, bias, add_to_y, stream
+        );
+    }
+}
+
+static inline void launch_quant_x(
     const float* x,
     int32_t* qxe,
     int32_t* qxo,
@@ -679,17 +745,66 @@ static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits, 
         const LevLayerWeights& lw = m->layers[l];
         __half* kc = (__half*)m->k_cache + (size_t)l * kv_layer_elems;
         __half* vc = (__half*)m->v_cache + (size_t)l * kv_layer_elems;
+        const int32_t q4k_r = m->q4k_rows_per_warp;
+        const int32_t q4k_variant = m->q4k_variant;
+        const int q4k_attn = (lw.wq_q4k != nullptr || lw.wk_q4k != nullptr ||
+                              lw.wv_q4k != nullptr);
+        const int q4k_mlp_in = (lw.wgate_q4k != nullptr || lw.wup_q4k != nullptr);
+        const int q4k_mlp_out = (lw.wdown_q4k != nullptr);
 
         // 2a. Pre-attention RMSNorm + quant -> buffer A
-        rmsnorm_quant_f32<<<1, 256, 0, stream>>>(
-            m->x, lw.attn_norm, m->qxe, m->qxo, m->sx, m->sumq, D, m->rms_eps
-        );
+        if (q4k_attn && q4k_variant == 0) {
+            rmsnorm_quant_f32_xn<<<1, 256, 0, stream>>>(
+                m->x, lw.attn_norm, m->qxe, m->qxo, m->sx, m->sumq, m->xn,
+                D, m->rms_eps
+            );
+        } else {
+            rmsnorm_quant_f32<<<1, 256, 0, stream>>>(
+                m->x, lw.attn_norm, m->qxe, m->qxo, m->sx, m->sumq, D, m->rms_eps
+            );
+        }
 
         // 2b. Fused Q + K + V projection
-        launch_dp4a_qkv(
-            lw, m->qxe, m->qxo, m->sx, m->sumq,
-            m->q, m->k, m->v, q_dim, kv_dim, D, f16, stream
-        );
+        if (q4k_attn) {
+            if (lw.wq_q4k != nullptr) {
+                lev_launch_q4k_site(
+                    q4k_variant, lw.wq_q4k, m->xn, m->qxe, m->qxo, m->sx,
+                    m->sumq, m->q, q_dim, D, q4k_r, lw.bq, 0, stream
+                );
+            } else {
+                launch_dp4a(
+                    lw.wq_pw, lw.wq_sc, m->qxe, m->qxo, m->sx, m->sumq,
+                    lw.bq, m->q, q_dim, D, 0, f16, stream
+                );
+            }
+            if (lw.wk_q4k != nullptr) {
+                lev_launch_q4k_site(
+                    q4k_variant, lw.wk_q4k, m->xn, m->qxe, m->qxo, m->sx,
+                    m->sumq, m->k, kv_dim, D, q4k_r, lw.bk, 0, stream
+                );
+            } else {
+                launch_dp4a(
+                    lw.wk_pw, lw.wk_sc, m->qxe, m->qxo, m->sx, m->sumq,
+                    lw.bk, m->k, kv_dim, D, 0, f16, stream
+                );
+            }
+            if (lw.wv_q4k != nullptr) {
+                lev_launch_q4k_site(
+                    q4k_variant, lw.wv_q4k, m->xn, m->qxe, m->qxo, m->sx,
+                    m->sumq, m->v, kv_dim, D, q4k_r, lw.bv, 0, stream
+                );
+            } else {
+                launch_dp4a(
+                    lw.wv_pw, lw.wv_sc, m->qxe, m->qxo, m->sx, m->sumq,
+                    lw.bv, m->v, kv_dim, D, 0, f16, stream
+                );
+            }
+        } else {
+            launch_dp4a_qkv(
+                lw, m->qxe, m->qxo, m->sx, m->sumq,
+                m->q, m->k, m->v, q_dim, kv_dim, D, f16, stream
+            );
+        }
 
         // 2c. RoPE + FP16 KV-cache append (pos from d_step_params[1])
         {
@@ -703,18 +818,35 @@ static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits, 
         }
 
         // 2d. Fused GQA attention + quant -> buffer A
-        attn_decode_gqa_quant<<<m->n_heads, m->head_dim, 0, stream>>>(
-            m->q, kc, vc, m->attn_out,
-            m->qxe, m->qxo, m->sx, m->sumq,
-            step_params, 1,
-            m->n_heads, m->n_kv_heads, m->head_dim, fuse_attn_quant
-        );
+        if (lw.wo_q4k != nullptr && q4k_variant == 0) {
+            // A native Q4_K attn_output consumes fp32 activations, so the
+            // attention kernel must materialize m->attn_out. The plain fused
+            // kernel writes only the int8 quantized copy on this path.
+            attn_decode_gqa_quant_f32<<<m->n_heads, m->head_dim, 0, stream>>>(
+                m->q, kc, vc, m->attn_out,
+                m->qxe, m->qxo, m->sx, m->sumq,
+                step_params, 1,
+                m->n_heads, m->n_kv_heads, m->head_dim, fuse_attn_quant
+            );
+        } else {
+            attn_decode_gqa_quant<<<m->n_heads, m->head_dim, 0, stream>>>(
+                m->q, kc, vc, m->attn_out,
+                m->qxe, m->qxo, m->sx, m->sumq,
+                step_params, 1,
+                m->n_heads, m->n_kv_heads, m->head_dim, fuse_attn_quant
+            );
+        }
         if (!fuse_attn_quant) {
             launch_quant_x(m->attn_out, m->qxe, m->qxo, m->sx, m->sumq, q_dim, stream);
         }
 
         // 2e. Attention output projection + residual add into x
-        if (m->sched.matvec_wo_cand < 0) {
+        if (lw.wo_q4k != nullptr) {
+            lev_launch_q4k_site(
+                q4k_variant, lw.wo_q4k, m->attn_out, m->qxe, m->qxo, m->sx,
+                m->sumq, m->x, D, q_dim, q4k_r, nullptr, 1, stream
+            );
+        } else if (m->sched.matvec_wo_cand < 0) {
             launch_dp4a(
                 lw.wo_pw, lw.wo_sc, m->qxe, m->qxo, m->sx, m->sumq,
                 nullptr, m->x, D, q_dim, 1, f16, stream
@@ -728,12 +860,70 @@ static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits, 
         }
 
         // 2f. Pre-MLP RMSNorm + quant -> buffer A
-        rmsnorm_quant_f32<<<1, 256, 0, stream>>>(
-            m->x, lw.ffn_norm, m->qxe, m->qxo, m->sx, m->sumq, D, m->rms_eps
-        );
+        if (q4k_mlp_in && q4k_variant == 0) {
+            rmsnorm_quant_f32_xn<<<1, 256, 0, stream>>>(
+                m->x, lw.ffn_norm, m->qxe, m->qxo, m->sx, m->sumq, m->xn,
+                D, m->rms_eps
+            );
+        } else {
+            rmsnorm_quant_f32<<<1, 256, 0, stream>>>(
+                m->x, lw.ffn_norm, m->qxe, m->qxo, m->sx, m->sumq, D, m->rms_eps
+            );
+        }
 
         // 2g. Fused Gate + Up + SwiGLU + quant (buffer A -> buffer B)
-        if (m->sched.gate_up_cand < 0) {
+        if (q4k_mlp_in || q4k_mlp_out) {
+            // Cycle 6: at least one side is a native Q4_K weight, or the down
+            // projection needs the fp32 SwiGLU output. Materialize fp32 gate
+            // and up, then either quantize for the Q4_0 down or keep fp32 for
+            // the native Q4_K down.
+            if (lw.wgate_q4k != nullptr) {
+                lev_launch_q4k_site(
+                    q4k_variant, lw.wgate_q4k, m->xn, m->qxe, m->qxo, m->sx,
+                    m->sumq, m->gate, I, D, q4k_r, nullptr, 0, stream
+                );
+            } else {
+                launch_dp4a(
+                    lw.wgate_pw, lw.wgate_sc, m->qxe, m->qxo, m->sx, m->sumq,
+                    nullptr, m->gate, I, D, 0, f16, stream
+                );
+            }
+            if (lw.wup_q4k != nullptr) {
+                lev_launch_q4k_site(
+                    q4k_variant, lw.wup_q4k, m->xn, m->qxe, m->qxo, m->sx,
+                    m->sumq, m->up, I, D, q4k_r, nullptr, 0, stream
+                );
+            } else {
+                launch_dp4a(
+                    lw.wup_pw, lw.wup_sc, m->qxe, m->qxo, m->sx, m->sumq,
+                    nullptr, m->up, I, D, 0, f16, stream
+                );
+            }
+            int32_t ng_i = I / LEV_Q4_GROUP_SIZE;
+            int32_t blocks = (ng_i + 7) / 8;
+            if (q4k_mlp_out) {
+                if (q4k_variant != 0) {
+                    // Cycle 7: the dp4a down consumes the int8 quantized
+                    // SwiGLU output from buffer B, exactly like the Q4_0
+                    // down path. No fp32 activation buffer is written.
+                    swiglu_quant_f32<<<blocks, 256, 0, stream>>>(
+                        m->gate, m->up, s->qxe2, s->qxo2, s->sx2, s->sumq2, ng_i
+                    );
+                } else {
+                    swiglu_f32<<<blocks, 256, 0, stream>>>(
+                        m->gate, m->up, m->ffn_act, ng_i
+                    );
+                }
+                lev_launch_q4k_site(
+                    q4k_variant, lw.wdown_q4k, m->ffn_act, s->qxe2, s->qxo2,
+                    s->sx2, s->sumq2, m->x, D, I, q4k_r, nullptr, 1, stream
+                );
+            } else {
+                swiglu_quant_f32<<<blocks, 256, 0, stream>>>(
+                    m->gate, m->up, s->qxe2, s->qxo2, s->sx2, s->sumq2, ng_i
+                );
+            }
+        } else if (m->sched.gate_up_cand < 0) {
             launch_gate_up_swiglu_quant(
                 lw, m->qxe, m->qxo, m->sx, m->sumq,
                 s->qxe2, s->qxo2, s->sx2, s->sumq2,
@@ -750,12 +940,12 @@ static void lev_launch_session_ops(LevDecodeSession* s, int32_t compute_logits, 
         }
 
         // 2h. Down projection (buffer B) + residual add into x
-        if (m->sched.matvec_down_cand < 0) {
+        if (!q4k_mlp_out && m->sched.matvec_down_cand < 0) {
             launch_dp4a(
                 lw.wdown_pw, lw.wdown_sc, s->qxe2, s->qxo2, s->sx2, s->sumq2,
                 nullptr, m->x, D, I, 1, f16, stream
             );
-        } else {
+        } else if (!q4k_mlp_out) {
             launch_dp4a_ru(
                 m->sched.matvec_down_cand, m->sched.matvec_down_wpb,
                 lw.wdown_pw, lw.wdown_sc, s->qxe2, s->qxo2, s->sx2, s->sumq2,
@@ -1223,6 +1413,12 @@ int lev_batch_session_create_k(
     void** out_session
 ) {
     if (m == nullptr || out_session == nullptr || m->layers == nullptr || m->n_layers <= 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    // Cycle 6: the batched decode path is Q4_0-only. A Q4_K_M model must use
+    // the single-stream decode session; this fails loudly instead of silently
+    // running Q4_K weights through the Q4_0 batch kernels.
+    if (m->q4k_mode != 0) {
         return (int)cudaErrorInvalidValue;
     }
     if (B != 1 && B != 2 && B != 4 && B != 8) {
@@ -1755,14 +1951,63 @@ int lev_decode_step(
         const LevLayerWeights& lw = m->layers[l];
         __half* kc = (__half*)m->k_cache + (size_t)l * kv_layer_elems;
         __half* vc = (__half*)m->v_cache + (size_t)l * kv_layer_elems;
+        const int32_t q4k_r = m->q4k_rows_per_warp;
+        const int32_t q4k_variant = m->q4k_variant;
+        const int q4k_attn = (lw.wq_q4k != nullptr || lw.wk_q4k != nullptr ||
+                              lw.wv_q4k != nullptr);
+        const int q4k_mlp_in = (lw.wgate_q4k != nullptr || lw.wup_q4k != nullptr);
+        const int q4k_mlp_out = (lw.wdown_q4k != nullptr);
 
-        rmsnorm_quant_f32<<<1, 256, 0, stream>>>(
-            m->x, lw.attn_norm, m->qxe, m->qxo, m->sx, m->sumq, D, m->rms_eps
-        );
-        launch_dp4a_qkv(
-            lw, m->qxe, m->qxo, m->sx, m->sumq,
-            m->q, m->k, m->v, q_dim, kv_dim, D, f16, stream
-        );
+        if (q4k_attn && q4k_variant == 0) {
+            rmsnorm_quant_f32_xn<<<1, 256, 0, stream>>>(
+                m->x, lw.attn_norm, m->qxe, m->qxo, m->sx, m->sumq, m->xn,
+                D, m->rms_eps
+            );
+        } else {
+            rmsnorm_quant_f32<<<1, 256, 0, stream>>>(
+                m->x, lw.attn_norm, m->qxe, m->qxo, m->sx, m->sumq, D, m->rms_eps
+            );
+        }
+        if (q4k_attn) {
+            if (lw.wq_q4k != nullptr) {
+                lev_launch_q4k_site(
+                    q4k_variant, lw.wq_q4k, m->xn, m->qxe, m->qxo, m->sx,
+                    m->sumq, m->q, q_dim, D, q4k_r, lw.bq, 0, stream
+                );
+            } else {
+                launch_dp4a(
+                    lw.wq_pw, lw.wq_sc, m->qxe, m->qxo, m->sx, m->sumq,
+                    lw.bq, m->q, q_dim, D, 0, f16, stream
+                );
+            }
+            if (lw.wk_q4k != nullptr) {
+                lev_launch_q4k_site(
+                    q4k_variant, lw.wk_q4k, m->xn, m->qxe, m->qxo, m->sx,
+                    m->sumq, m->k, kv_dim, D, q4k_r, lw.bk, 0, stream
+                );
+            } else {
+                launch_dp4a(
+                    lw.wk_pw, lw.wk_sc, m->qxe, m->qxo, m->sx, m->sumq,
+                    lw.bk, m->k, kv_dim, D, 0, f16, stream
+                );
+            }
+            if (lw.wv_q4k != nullptr) {
+                lev_launch_q4k_site(
+                    q4k_variant, lw.wv_q4k, m->xn, m->qxe, m->qxo, m->sx,
+                    m->sumq, m->v, kv_dim, D, q4k_r, lw.bv, 0, stream
+                );
+            } else {
+                launch_dp4a(
+                    lw.wv_pw, lw.wv_sc, m->qxe, m->qxo, m->sx, m->sumq,
+                    lw.bv, m->v, kv_dim, D, 0, f16, stream
+                );
+            }
+        } else {
+            launch_dp4a_qkv(
+                lw, m->qxe, m->qxo, m->sx, m->sumq,
+                m->q, m->k, m->v, q_dim, kv_dim, D, f16, stream
+            );
+        }
 
         {
             int32_t total_q_pairs = m->n_heads * (m->head_dim >> 1);
@@ -1773,37 +2018,93 @@ int lev_decode_step(
             );
         }
 
-        attn_decode_gqa_quant<<<m->n_heads, m->head_dim, 0, stream>>>(
-            m->q, kc, vc, m->attn_out,
-            m->qxe, m->qxo, m->sx, m->sumq,
-            nullptr, pos + 1,
-            m->n_heads, m->n_kv_heads, m->head_dim, fuse_attn_quant
-        );
+        if (lw.wo_q4k != nullptr && q4k_variant == 0) {
+            // Same cycle-6 fix as the session dispatch: a native Q4_K
+            // attn_output needs the fp32 attention output.
+            attn_decode_gqa_quant_f32<<<m->n_heads, m->head_dim, 0, stream>>>(
+                m->q, kc, vc, m->attn_out,
+                m->qxe, m->qxo, m->sx, m->sumq,
+                nullptr, pos + 1,
+                m->n_heads, m->n_kv_heads, m->head_dim, fuse_attn_quant
+            );
+        } else {
+            attn_decode_gqa_quant<<<m->n_heads, m->head_dim, 0, stream>>>(
+                m->q, kc, vc, m->attn_out,
+                m->qxe, m->qxo, m->sx, m->sumq,
+                nullptr, pos + 1,
+                m->n_heads, m->n_kv_heads, m->head_dim, fuse_attn_quant
+            );
+        }
         if (!fuse_attn_quant) {
             launch_quant_x(m->attn_out, m->qxe, m->qxo, m->sx, m->sumq, q_dim, stream);
         }
 
-        launch_dp4a(
-            lw.wo_pw, lw.wo_sc, m->qxe, m->qxo, m->sx, m->sumq,
-            nullptr, m->x, D, q_dim, 1, f16, stream
-        );
+        if (lw.wo_q4k != nullptr) {
+            lev_launch_q4k_site(
+                q4k_variant, lw.wo_q4k, m->attn_out, m->qxe, m->qxo, m->sx,
+                m->sumq, m->x, D, q_dim, q4k_r, nullptr, 1, stream
+            );
+        } else {
+            launch_dp4a(
+                lw.wo_pw, lw.wo_sc, m->qxe, m->qxo, m->sx, m->sumq,
+                nullptr, m->x, D, q_dim, 1, f16, stream
+            );
+        }
 
-        rmsnorm_quant_f32<<<1, 256, 0, stream>>>(
-            m->x, lw.ffn_norm, m->qxe, m->qxo, m->sx, m->sumq, D, m->rms_eps
-        );
-        launch_dp4a(lw.wgate_pw, lw.wgate_sc, m->qxe, m->qxo, m->sx, m->sumq,
-                    nullptr, m->gate, I, D, 0, f16, stream);
-        launch_dp4a(lw.wup_pw, lw.wup_sc, m->qxe, m->qxo, m->sx, m->sumq,
-                    nullptr, m->up, I, D, 0, f16, stream);
-        {
+        if (q4k_mlp_in && q4k_variant == 0) {
+            rmsnorm_quant_f32_xn<<<1, 256, 0, stream>>>(
+                m->x, lw.ffn_norm, m->qxe, m->qxo, m->sx, m->sumq, m->xn,
+                D, m->rms_eps
+            );
+        } else {
+            rmsnorm_quant_f32<<<1, 256, 0, stream>>>(
+                m->x, lw.ffn_norm, m->qxe, m->qxo, m->sx, m->sumq, D, m->rms_eps
+            );
+        }
+        if (lw.wgate_q4k != nullptr) {
+            lev_launch_q4k_site(
+                q4k_variant, lw.wgate_q4k, m->xn, m->qxe, m->qxo, m->sx,
+                m->sumq, m->gate, I, D, q4k_r, nullptr, 0, stream
+            );
+        } else {
+            launch_dp4a(lw.wgate_pw, lw.wgate_sc, m->qxe, m->qxo, m->sx, m->sumq,
+                        nullptr, m->gate, I, D, 0, f16, stream);
+        }
+        if (lw.wup_q4k != nullptr) {
+            lev_launch_q4k_site(
+                q4k_variant, lw.wup_q4k, m->xn, m->qxe, m->qxo, m->sx,
+                m->sumq, m->up, I, D, q4k_r, nullptr, 0, stream
+            );
+        } else {
+            launch_dp4a(lw.wup_pw, lw.wup_sc, m->qxe, m->qxo, m->sx, m->sumq,
+                        nullptr, m->up, I, D, 0, f16, stream);
+        }
+        if (q4k_mlp_out) {
+            int32_t ng_i = I / LEV_Q4_GROUP_SIZE;
+            int32_t blocks = (ng_i + 7) / 8;
+            if (q4k_variant != 0) {
+                // Cycle 7: dp4a down reads the int8 SwiGLU output.
+                swiglu_quant_f32<<<blocks, 256, 0, stream>>>(
+                    m->gate, m->up, m->qxe, m->qxo, m->sx, m->sumq, ng_i
+                );
+            } else {
+                swiglu_f32<<<blocks, 256, 0, stream>>>(
+                    m->gate, m->up, m->ffn_act, ng_i
+                );
+            }
+            lev_launch_q4k_site(
+                q4k_variant, lw.wdown_q4k, m->ffn_act, m->qxe, m->qxo,
+                m->sx, m->sumq, m->x, D, I, q4k_r, nullptr, 1, stream
+            );
+        } else {
             int32_t ng_i = I / LEV_Q4_GROUP_SIZE;
             int32_t blocks = (ng_i + 7) / 8;
             swiglu_quant_f32<<<blocks, 256, 0, stream>>>(
                 m->gate, m->up, m->qxe, m->qxo, m->sx, m->sumq, ng_i
             );
+            launch_dp4a(lw.wdown_pw, lw.wdown_sc, m->qxe, m->qxo, m->sx, m->sumq,
+                        nullptr, m->x, D, I, 1, f16, stream);
         }
-        launch_dp4a(lw.wdown_pw, lw.wdown_sc, m->qxe, m->qxo, m->sx, m->sumq,
-                    nullptr, m->x, D, I, 1, f16, stream);
     }
 
     if (compute_logits != 0) {
