@@ -1,0 +1,3 @@
+[syntax] g++ -fsyntax-only -std=c++17 -I/tmp/tmp6aj8y4o3 -x c++ /tmp/tmp6aj8y4o3/whole_model_host.cpp
+[syntax] 188799 bytes of CUDA source, 60 launches rewritten
+[syntax] PASS

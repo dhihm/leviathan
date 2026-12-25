@@ -14,7 +14,7 @@ import subprocess
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -181,3 +181,169 @@ def select_k(records: List[Dict[str, Any]]) -> int:
     if not passing:
         return 1
     return int(max(passing, key=lambda r: r["tok_s"])["k"])
+
+
+def qualify_steps(
+    runner: CudaModelRunner,
+    prompt_tokens: List[int],
+    n_tokens: int,
+    k_candidates: Tuple[int, ...] = (1, 2, 4, 8),
+    reps: int = 3,
+    max_steps: int = 16,
+) -> List[Dict[str, Any]]:
+    """Measure every bounded K candidate on the real device, gated vs K=1."""
+    if any(k < 1 or k > max_steps for k in k_candidates):
+        raise ValueError(f"K candidates must be in [1, {max_steps}]: {k_candidates}")
+    if 1 not in k_candidates:
+        k_candidates = (1,) + tuple(k_candidates)
+    n_tokens = max(n_tokens, max(k_candidates))
+    for k in k_candidates:
+        if n_tokens % k != 0:
+            raise ValueError(f"qualification token count {n_tokens} is not a multiple of K={k}")
+
+    records: List[Dict[str, Any]] = []
+    ref_tokens: List[int] = []
+    ref_logits: Optional[np.ndarray] = None
+    for k in k_candidates:
+        if runner.steps_per_launch != k:
+            runner.create_session(k)
+        next_tok, pos = prefill(runner, prompt_tokens)
+        if k != 1:
+            # Capture and warm the K-step graph, then restore the prompt state
+            # with the same session. The warmup tokens are deterministic, so the
+            # restored prompt KV slots match what the timed run rewrites.
+            run_decode_k(runner, next_tok, pos, min(2 * k, n_tokens), reps=1)
+            next_tok, pos = prefill(runner, prompt_tokens)
+        res = run_decode_k(runner, next_tok, pos, n_tokens, reps=reps)
+        if k == 1:
+            ref_tokens = res["tokens"]
+            ref_logits = res["logits"]
+        rec = {
+            "k": k,
+            "calls": n_tokens // k,
+            "tokens": n_tokens,
+            "samples_s": [round(s, 6) for s in res["samples_s"]],
+            "median_s": round(res["median_s"], 6),
+            "tok_s": round(res["tok_s"], 2),
+            "gate": gate_vs_reference(res["tokens"], res["logits"], ref_tokens, ref_logits),
+            "output_head": decode_token_pieces(runner.reader, res["tokens"][:8]),
+        }
+        records.append(rec)
+        print(
+            f"[qualify] K={k}: {rec['tok_s']:.1f} tok/s "
+            f"median {rec['median_s'] * 1e3:.1f} ms for {n_tokens} tokens "
+            f"gate={'pass' if rec['gate']['pass'] else 'FAIL'} "
+            f"(tokens_match={rec['gate']['tokens_match']}, "
+            f"logits_max_abs={rec['gate']['logits_max_abs']})",
+            flush=True,
+        )
+    return records
+
+
+def _manifest_host() -> Dict[str, Any]:
+    """Resolve manifest constants from the host module (repo or standalone)."""
+    g = globals()
+    names = (
+        "QUAL_SCHEMA", "kernel_set_sha256", "kernel_set_spec",
+        "BATCH_OP", "LLAMA_CPP_BASELINE_TOKS",
+    )
+    host = {n: g[n] for n in names if n in g}
+    missing = [n for n in names if n not in host]
+    if missing:
+        import sys
+
+        main = sys.modules.get("__main__")
+        if main is not None and all(hasattr(main, n) for n in missing):
+            for n in missing:
+                host[n] = getattr(main, n)
+        else:
+            import whole_model  # deferred: fully loaded by call time
+
+            for n in missing:
+                host[n] = getattr(whole_model, n)
+    return host
+
+
+def build_manifest(
+    records: List[Dict[str, Any]],
+    selected_k: int,
+    identity: Dict[str, Any],
+    gpu_name: str,
+    arch: str,
+    prompt_tokens: List[int],
+    n_tokens: int,
+    kernels: Optional[Dict[str, Any]] = None,
+    kernel_e2e: Optional[Dict[str, Any]] = None,
+    batch_records: Optional[List[Dict[str, Any]]] = None,
+    selected_b: int = 1,
+    batch_single: Optional[Dict[str, Any]] = None,
+    q4k: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    host = _manifest_host()
+    baseline = next((r for r in records if r["k"] == 1), None)
+    selected = next((r for r in records if r["k"] == selected_k), None)
+    batch_records = batch_records or []
+    batch_selected = next((r for r in batch_records if r["b"] == selected_b), None)
+    return {
+        "schema": host["QUAL_SCHEMA"],
+        "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "device": {"name": gpu_name, "arch": arch},
+        "model": identity["model"],
+        "source": identity["source"],
+        "kernel_set": {
+            "sha256": (kernels or {}).get("candidate_set_sha256", host["kernel_set_sha256"]()),
+            "spec": (kernels or {}).get("candidate_set", host["kernel_set_spec"]()),
+        },
+        "bucket": {
+            "name": "short-context",
+            "context_tokens_max": 128,
+            "prompt_tokens": len(prompt_tokens),
+        },
+        "measurement": {"tokens": n_tokens, "reps": len(records[0]["samples_s"]) if records else 0},
+        "kernels": kernels or {},
+        "kernel_end_to_end": kernel_e2e or {},
+        "kernel_schedule_applied": bool((kernel_e2e or {}).get("schedule_applied", False)),
+        "candidates": records,
+        "selected": {
+            "k": selected_k,
+            "tok_s": selected["tok_s"] if selected else None,
+            "median_s": selected["median_s"] if selected else None,
+            "b": selected_b,
+            "aggregate_tok_s": (batch_selected or {}).get("aggregate_tok_s"),
+            "per_seq_tok_s": (batch_selected or {}).get("per_seq_tok_s"),
+            "kernels": {
+                b["site"]: {
+                    "id": b["selected"]["id"],
+                    "r": b["selected"]["r"],
+                    "u": b["selected"]["u"],
+                    "wpb": b["selected"]["wpb"],
+                }
+                for b in (kernels or {}).get("buckets", [])
+            },
+            "q4k_r": (q4k or {}).get("selected_r"),
+            "q4k_variant": (q4k or {}).get("selected_variant"),
+        },
+        "baseline": {
+            "k": 1,
+            "tok_s": baseline["tok_s"] if baseline else None,
+        },
+        "batch": {
+            "op": host["BATCH_OP"],
+            "candidates": batch_records,
+            "selected_b": selected_b,
+            "selected_aggregate_tok_s": (batch_selected or {}).get("aggregate_tok_s"),
+            "selected_per_seq_tok_s": (batch_selected or {}).get("per_seq_tok_s"),
+            "single_stream": batch_single or {},
+            "rival": {
+                "engine": "llama.cpp",
+                "single_decode_tok_s": host["LLAMA_CPP_BASELINE_TOKS"],
+                "batched_aggregate": "measured separately (llama-bench -np); not part of this run",
+            },
+        },
+        "q4k": q4k or {},
+        "rival": {
+            "engine": "llama.cpp",
+            "decode_tok_s": host["LLAMA_CPP_BASELINE_TOKS"],
+            "source": "issue #14, same GGUF, same Colab T4, 63-token decode",
+        },
+    }

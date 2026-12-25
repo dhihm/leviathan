@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
-"""Standalone whole-model CUDA decode driver for Leviathan (Qwen2.5-1.5B Q4_0).
+"""Standalone whole-model CUDA decode driver for Leviathan (Qwen2.5-1.5B).
 
-Uses `whole_model.cu` + `whole_model2.cu` + `whole_model3.cu` verbatim, split
-into whole_model_cuda.py + whole_model_cuda2.py + whole_model_cuda3.py (all
+Uses `whole_model.cu` + `whole_model2.cu` + `whole_model3.cu` +
+`whole_model4.cu` verbatim, split into whole_model_cuda.py +
+whole_model_cuda2.py + whole_model_cuda3.py + whole_model_cuda4.py (all
 fetched from GitHub when running as a single standalone file), so it runs on
 Colab T4 via `colab exec -f tools/cuda-prototype/whole_model.py`.
 
   python3 tools/cuda-prototype/whole_model.py --selftest     # offline CPU check
   python3 tools/cuda-prototype/whole_model.py --decode-tokens 64   # Colab T4
+  LEV_QUANT=q4_k_m python3 tools/cuda-prototype/whole_model.py --decode-tokens 64
 
 The GPU run qualifies, in order: per-shape kernel candidates (bitwise gate),
 K-step CUDA-Graph schedules (token-exact gate), batched decode B in {1,2,4,8}
 (per-sequence gate) and chunked prefill M in {16,32,64} (prompt-end logits
 gate), then decodes with the selected candidates and writes the manifest.
+With `--quant q4_k_m` (or `LEV_QUANT=q4_k_m`) the Q4_K_M GGUF is loaded, Q4_K
+tensors are bound natively through the cycle-5 `q4k_matvec` kernel (sealed
+R=4), Q6_K/F16/F32 tensors keep the dequant->requant Q4_0 path, a Q4_K
+`token_embd`/`output` takes the labeled `q4k_dequant_requant` fallback (its
+embedding/lm_head kernels are lev-Q4_0-only), and batched decode / chunked
+prefill fall back to the single-stream token-by-token path.
 
   --gguf /path/to/model.gguf --hf-ref Qwen/Qwen2.5-1.5B-Instruct   # local + HF gate
 """
@@ -38,7 +46,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 LLAMA_CPP_BASELINE_TOKS = 137.7
-QUAL_SCHEMA = "lev-qualification-4"
+QUAL_SCHEMA = "lev-qualification-7"
 BATCH_OP = "q4_decode_batch"
 
 
@@ -66,6 +74,8 @@ NW_CANDIDATES = _env_ints("LEV_NW_CANDIDATES", "4,8,16")
 MAX_RU = int(os.environ.get("LEV_MAX_RU", "16"))
 DEFAULT_HF_REPO = "Qwen/Qwen2.5-1.5B-Instruct-GGUF"
 DEFAULT_HF_FILE = "qwen2.5-1.5b-instruct-q4_0.gguf"
+Q4KM_HF_FILE = "qwen2.5-1.5b-instruct-q4_k_m.gguf"
+QUANT_FILES = {"q4_0": DEFAULT_HF_FILE, "q4_k_m": Q4KM_HF_FILE}
 # Qwen2.5 BPE tokens for "The capital of France is"
 DEFAULT_PROMPT_TOKENS = [785, 6722, 315, 9625, 374]
 
@@ -78,6 +88,7 @@ try:
     from whole_model_cuda import CUDA_SRC_A
     from whole_model_cuda2 import CUDA_SRC_B
     from whole_model_cuda3 import CUDA_SRC_C
+    from whole_model_cuda4 import CUDA_SRC_D
 except ImportError:
     # Standalone single-file mode (e.g. Colab): fetch all split-out modules.
     _CUDA_SRC_URLS = (
@@ -87,10 +98,12 @@ except ImportError:
         "tools/cuda-prototype/whole_model_cuda2.py",
         "https://raw.githubusercontent.com/dhihm/leviathan/main/"
         "tools/cuda-prototype/whole_model_cuda3.py",
+        "https://raw.githubusercontent.com/dhihm/leviathan/main/"
+        "tools/cuda-prototype/whole_model_cuda4.py",
     )
     _cuda_parts: List[str] = []
     for _url, _key in zip(
-        _CUDA_SRC_URLS, ("CUDA_SRC_A", "CUDA_SRC_B", "CUDA_SRC_C")
+        _CUDA_SRC_URLS, ("CUDA_SRC_A", "CUDA_SRC_B", "CUDA_SRC_C", "CUDA_SRC_D")
     ):
         print(f"[cuda-src] fetching {_url}", flush=True)
         _cuda_ns: Dict[str, Any] = {"__name__": "whole_model_cuda"}
@@ -99,8 +112,8 @@ except ImportError:
             _cuda_ns,
         )
         _cuda_parts.append(_cuda_ns[_key])
-    CUDA_SRC_A, CUDA_SRC_B, CUDA_SRC_C = _cuda_parts
-CUDA_SRC = CUDA_SRC_A + CUDA_SRC_B + CUDA_SRC_C
+    CUDA_SRC_A, CUDA_SRC_B, CUDA_SRC_C, CUDA_SRC_D = _cuda_parts
+CUDA_SRC = CUDA_SRC_A + CUDA_SRC_B + CUDA_SRC_C + CUDA_SRC_D
 
 # ---------------------------------------------------------------------------
 # Batched-decode qualification helpers (cycle 3), split into
@@ -137,13 +150,23 @@ except ImportError:
 # ---------------------------------------------------------------------------
 try:
     from whole_model_common import (
-        compare_logits, decode_token_pieces, detect_sm_arch, download_gguf,
-        gate_vs_reference, prefill, run_decode_k, select_k, sha256_file,
+        build_manifest, compare_logits, decode_token_pieces, detect_sm_arch,
+        download_gguf, gate_vs_reference, prefill, qualify_steps,
+        run_decode_k, select_k, sha256_file,
     )
     from whole_model_prefill import (
         LEV_MAX_CHUNK, M_CANDIDATES, PREFILL_LENGTHS, PREFILL_OP,
         CudaPrefillBackend, bind_prefill_entry_points, prefill_selftest,
         qualify_prefill,
+    )
+    from whole_model_q4k import (
+        Q4K_BLOCK_BYTES, Q4K_GGML_TYPE, Q4K_OP, Q4K_QK,
+        add_q4k_args, bind_q4k_entry_points,
+        dequant_gguf_q4_k, parse_q4k_args, q4k_block_bytes, q4k_parser_check,
+        q4k_selftest,
+        qualify_q4k, classify_weight_binding, q4km_logits_gate,
+        q4km_model_weight_gate, q4km_token_stream_check,
+        q4km_whole_model_section,
     )
 except ImportError:
     for _url in (
@@ -151,6 +174,8 @@ except ImportError:
         "tools/cuda-prototype/whole_model_common.py",
         "https://raw.githubusercontent.com/dhihm/leviathan/main/"
         "tools/cuda-prototype/whole_model_prefill.py",
+        "https://raw.githubusercontent.com/dhihm/leviathan/main/"
+        "tools/cuda-prototype/whole_model_q4k.py",
     ):
         print(f"[split-src] fetching {_url}", flush=True)
         exec(
@@ -167,6 +192,7 @@ GGUF_MAGIC = b"GGUF"
 GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
 GGML_TYPE_Q4_0 = 2
+GGML_TYPE_Q4_K = 12
 GGML_TYPE_Q8_0 = 8
 GGML_TYPE_Q6_K = 14
 
@@ -228,6 +254,10 @@ class TensorInfo:
             if n % 32 != 0:
                 raise ValueError(f"Q8_0 tensor {self.name} elements {n} not divisible by 32")
             return (n // 32) * 34
+        if self.ggml_type == GGML_TYPE_Q4_K:
+            if n % 256 != 0:
+                raise ValueError(f"Q4_K tensor {self.name} elements {n} not divisible by 256")
+            return (n // 256) * 144
         if self.ggml_type == GGML_TYPE_Q6_K:
             if n % 256 != 0:
                 raise ValueError(f"Q6_K tensor {self.name} elements {n} not divisible by 256")
@@ -351,10 +381,90 @@ class GGUFReader:
                 raise ValueError(f"Q6_K tensor {name} K={k} not divisible by 256")
             pw, sc = repack_gguf_q6_k_to_lev(raw, m, k, scales_f16=scales_f16)
             return pw, sc, m, k
+        if info.ggml_type == GGML_TYPE_Q4_K:
+            # Q4_K is never requantized. The cycle-6 whole-model Q4_K_M path
+            # binds the raw blocks through read_q4k_blocks()/q4k_matvec; this
+            # helper only produces lev-Q4_0 (or Q6_K->Q4_0) weights.
+            raise NotImplementedError(
+                f"Tensor {name} is Q4_K (ggml_type=12); Q4_K is never "
+                "requantized. Use read_q4k_blocks() for native whole-model "
+                "binding (--quant q4_k_m), or a Q4_0 GGUF for the Q4_0 path. "
+                "Only token_embd/output may use the labeled "
+                "read_q4k_dequant_to_lev_q4 fallback (their kernels are "
+                "lev-Q4_0-only)."
+            )
         raise NotImplementedError(
             f"Tensor {name} has unsupported ggml_type={info.ggml_type}; "
-            "use a Q4_0 GGUF (F32/F16/Q8_0/Q4_0/Q6_K supported)."
+            "use a Q4_0 or Q4_K_M GGUF (F32/F16/Q8_0/Q4_0/Q4_K/Q6_K "
+            "supported; unsupported types fail loudly)."
         )
+
+    def read_q4k_dequant_to_lev_q4(
+        self, name: str, scales_f16: bool = True, chunk_rows: int = 2048
+    ) -> Tuple[np.ndarray, np.ndarray, int, int]:
+        """Labeled fallback: Q4_K blocks dequantized and requantized to lev-Q4_0.
+
+        Used only for `token_embd.weight` / `output.weight`, whose consumers
+        (the embedding-lookup and lm_head kernels) are lev-Q4_0-only. The
+        Q4_K matrix path stays native (`read_q4k_blocks`); this method is an
+        accuracy approximation and the whole-model loader records it as a
+        `q4k_dequant_requant` fallback binding.
+
+        Returns (pw_u8[M, K//2], scales[M, K//32], M, K) in
+        cuda-q4-g32-u4off8-v1, the same layout `read_q4_packed` returns.
+        """
+        info = self.tensors[name]
+        if info.ggml_type != GGML_TYPE_Q4_K:
+            raise ValueError(
+                f"read_q4k_dequant_to_lev_q4({name}) expects ggml_type=12, "
+                f"got {info.ggml_type}"
+            )
+        if len(info.dims) != 2:
+            raise ValueError(
+                f"Expected 2D Q4_K weight {name}, got dims={info.dims}"
+            )
+        k, m = int(info.dims[0]), int(info.dims[1])
+        if k % Q4K_QK != 0:
+            raise ValueError(
+                f"Q4_K tensor {name} K={k} not divisible by {Q4K_QK}"
+            )
+        raw = self.read_tensor_bytes(name)
+        expected = m * (k // Q4K_QK) * Q4K_BLOCK_BYTES
+        if len(raw) != expected:
+            raise ValueError(
+                f"Q4_K tensor {name} has {len(raw)} bytes, expected {expected}"
+            )
+        pw, sc = repack_gguf_q4_k_to_lev_q4(
+            raw, m, k, chunk_rows=chunk_rows, scales_f16=scales_f16
+        )
+        return pw, sc, m, k
+
+    def read_q4k_blocks(self, name: str) -> Tuple[np.ndarray, int, int]:
+        """Return raw GGML block_q4_K bytes as uint8[m*(k//256)*144], m, k.
+
+        This is the native whole-model Q4_K_M binding (cycle 6): the bytes go
+        to the device unchanged and the cycle-5 q4k_matvec kernel dequantizes
+        them in-kernel. It never requantizes Q4_K; calling it on any other
+        ggml type fails loudly.
+        """
+        info = self.tensors[name]
+        if info.ggml_type != GGML_TYPE_Q4_K:
+            raise ValueError(
+                f"read_q4k_blocks({name}) expects ggml_type=12, got "
+                f"{info.ggml_type}"
+            )
+        if len(info.dims) != 2:
+            raise ValueError(f"Expected 2D Q4_K weight {name}, got dims={info.dims}")
+        k, m = int(info.dims[0]), int(info.dims[1])
+        if k % 256 != 0:
+            raise ValueError(f"Q4_K tensor {name} K={k} not divisible by 256")
+        raw = self.read_tensor_bytes(name)
+        expected = m * (k // 256) * 144
+        if len(raw) != expected:
+            raise ValueError(
+                f"Q4_K tensor {name} has {len(raw)} bytes, expected {expected}"
+            )
+        return np.frombuffer(raw, dtype=np.uint8).copy(), m, k
 
 
 # ---------------------------------------------------------------------------
@@ -450,6 +560,61 @@ def repack_gguf_q6_k_to_lev(
     return pw, sc
 
 
+def repack_gguf_q4_k_to_lev_q4(
+    raw: bytes | memoryview | np.ndarray,
+    m: int,
+    k: int,
+    chunk_rows: int = 2048,
+    scales_f16: bool = True,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Dequantize GGUF Q4_K in row chunks and repack to lev-Q4_0.
+
+    This is the **labeled fallback** for Q4_K tensors whose consumers are
+    lev-Q4_0-only (token_embd / lm_head): the Q4_K blocks are dequantized
+    with the cycle-5 GGML host oracle and requantized to
+    `cuda-q4-g32-u4off8-v1`. It is an approximation (Q4_0 cannot represent
+    the Q4_K super-block scales/mins), never used for the native Q4_K weight
+    matrices, and the binding is recorded in the manifest as a
+    `q4k_dequant_requant` fallback.
+
+    Row chunking bounds host memory: a Q4_K embedding is
+    `vocab x hidden` blocks (about 131 MB raw, about 0.9 GB as fp32).
+    """
+    if k % Q4K_QK != 0:
+        raise ValueError(f"Q4_K tensor K={k} not divisible by {Q4K_QK}")
+    if m <= 0 or k <= 0:
+        raise ValueError(f"Q4_K tensor has empty shape [{m}x{k}]")
+    num_groups = k // 32
+    bytes_per_row = (k // Q4K_QK) * Q4K_BLOCK_BYTES
+    pw = np.empty((m, k // 2), dtype=np.uint8)
+    sc = np.empty((m, num_groups), dtype=np.float16 if scales_f16 else np.float32)
+    buf = (
+        np.frombuffer(raw, dtype=np.uint8).reshape(-1)
+        if isinstance(raw, (bytes, bytearray, memoryview))
+        else np.ascontiguousarray(raw, dtype=np.uint8).reshape(-1)
+    )
+    expected = m * bytes_per_row
+    if buf.size != expected:
+        raise ValueError(
+            f"Q4_K raw size {buf.size} != {m}x{k} = {expected} bytes"
+        )
+    chunk = max(1, int(chunk_rows))
+    for r0 in range(0, m, chunk):
+        r1 = min(r0 + chunk, m)
+        w = dequant_gguf_q4_k(
+            buf[r0 * bytes_per_row : r1 * bytes_per_row], r1 - r0, k
+        )
+        if not np.isfinite(w).all():
+            raise ValueError(
+                f"Q4_K tensor dequantized to non-finite values in rows "
+                f"[{r0}, {r1}); refusing to bind it"
+            )
+        pw_c, sc_c = quantize_f32_to_lev_q4(w, scales_f16=scales_f16)
+        pw[r0:r1] = pw_c
+        sc[r0:r1] = sc_c
+    return pw, sc
+
+
 def quantize_f32_to_lev_q4(
     w: np.ndarray, scales_f16: bool = True
 ) -> Tuple[np.ndarray, np.ndarray]:
@@ -496,6 +661,13 @@ class LevLayerWeights(ctypes.Structure):
         ("wup_sc", ctypes.c_void_p),
         ("wdown_pw", ctypes.c_void_p),
         ("wdown_sc", ctypes.c_void_p),
+        ("wq_q4k", ctypes.c_void_p),
+        ("wk_q4k", ctypes.c_void_p),
+        ("wv_q4k", ctypes.c_void_p),
+        ("wo_q4k", ctypes.c_void_p),
+        ("wgate_q4k", ctypes.c_void_p),
+        ("wup_q4k", ctypes.c_void_p),
+        ("wdown_q4k", ctypes.c_void_p),
     ]
 
 
@@ -550,6 +722,10 @@ class LevModelDesc(ctypes.Structure):
         ("k_cache", ctypes.c_void_p),
         ("v_cache", ctypes.c_void_p),
         ("sched", LevKernelSched),
+        ("ffn_act", ctypes.c_void_p),
+        ("q4k_mode", ctypes.c_int32),
+        ("q4k_rows_per_warp", ctypes.c_int32),
+        ("q4k_variant", ctypes.c_int32),
     ]
 
 
@@ -729,6 +905,8 @@ def compile_cuda_so(arch: Optional[str] = None) -> ctypes.CDLL:
 
     # Cycle 4 chunked-prefill entry points.
     bind_prefill_entry_points(lib)
+    # Cycle 5 Q4_K matvec entry points.
+    bind_q4k_entry_points(lib)
     return lib
 
 
@@ -746,6 +924,7 @@ class CudaModelRunner:
         use_graph: bool = True,
         scales_f16: bool = True,
         steps_per_launch: int = 1,
+        native_q4k: bool = True,
     ) -> None:
         self.lib = lib
         self.reader = reader
@@ -758,6 +937,11 @@ class CudaModelRunner:
         self.use_graph = use_graph
         self.scales_f16 = scales_f16
         self.steps_per_launch = int(steps_per_launch)
+        self.native_q4k = bool(native_q4k)
+        self.q4k_bindings: List[Tuple[str, int, int]] = []
+        self.q4k_tensors: List[str] = []
+        self.fallback_bindings: List[Tuple[str, int]] = []
+        self.q4k_requant_bindings: List[Tuple[str, int, int]] = []
 
         arch = reader.meta.get("general.architecture", "qwen2")
         self.n_layers = int(reader.meta[f"{arch}.block_count"])
@@ -770,8 +954,14 @@ class CudaModelRunner:
         self.rope_theta = float(reader.meta.get(f"{arch}.rope.freq_base", 1000000.0))
         self.max_seq = max_seq
 
-        emb_pw, emb_sc, vocab_size, emb_k = reader.read_q4_packed(
-            "token_embd.weight", scales_f16=self.scales_f16
+        # Cycle 6 follow-up: the Qwen Q4_K_M GGUF stores token_embd as Q4_K
+        # (type 12), not Q6_K. The embedding-lookup and lm_head kernels are
+        # lev-Q4_0-only, so a Q4_K embedding/lm_head takes the labeled
+        # Q4_K dequant->lev-Q4_0 requant fallback (an approximation, recorded
+        # in fallback_bindings/q4k_requant_bindings and in the manifest).
+        # Q4_K weight matrices elsewhere keep the native q4k_matvec path.
+        emb_pw, emb_sc, vocab_size, emb_k = self._read_embed_or_head(
+            reader, "token_embd.weight"
         )
         assert emb_k == self.hidden_size
         self.vocab_size = vocab_size
@@ -781,8 +971,8 @@ class CudaModelRunner:
         self.out_norm = self._upload(reader.read_f32_1d("output_norm.weight"))
 
         if "output.weight" in reader.tensors:
-            lm_pw, lm_sc, lm_m, lm_k = reader.read_q4_packed(
-                "output.weight", scales_f16=self.scales_f16
+            lm_pw, lm_sc, lm_m, lm_k = self._read_embed_or_head(
+                reader, "output.weight"
             )
             assert lm_m == self.vocab_size and lm_k == self.hidden_size
             self.lm_head_pw = self._upload(lm_pw)
@@ -797,17 +987,34 @@ class CudaModelRunner:
             p = f"blk.{l}"
             lw = self.layers_arr[l]
             lw.attn_norm = self._upload(reader.read_f32_1d(f"{p}.attn_norm.weight"))
-            lw.wq_pw, lw.wq_sc = self._upload_q4(reader, f"{p}.attn_q.weight")
+            lw.wq_q4k, lw.wq_pw, lw.wq_sc = self._upload_mat(
+                reader, f"{p}.attn_q.weight",
+                self.n_heads * self.head_dim, self.hidden_size
+            )
             lw.bq = self._upload_opt_f32(reader, f"{p}.attn_q.bias")
-            lw.wk_pw, lw.wk_sc = self._upload_q4(reader, f"{p}.attn_k.weight")
+            lw.wk_q4k, lw.wk_pw, lw.wk_sc = self._upload_mat(
+                reader, f"{p}.attn_k.weight", self.n_kv_heads * self.head_dim, self.hidden_size
+            )
             lw.bk = self._upload_opt_f32(reader, f"{p}.attn_k.bias")
-            lw.wv_pw, lw.wv_sc = self._upload_q4(reader, f"{p}.attn_v.weight")
+            lw.wv_q4k, lw.wv_pw, lw.wv_sc = self._upload_mat(
+                reader, f"{p}.attn_v.weight", self.n_kv_heads * self.head_dim, self.hidden_size
+            )
             lw.bv = self._upload_opt_f32(reader, f"{p}.attn_v.bias")
-            lw.wo_pw, lw.wo_sc = self._upload_q4(reader, f"{p}.attn_output.weight")
+            lw.wo_q4k, lw.wo_pw, lw.wo_sc = self._upload_mat(
+                reader, f"{p}.attn_output.weight", self.hidden_size, self.n_heads * self.head_dim
+            )
             lw.ffn_norm = self._upload(reader.read_f32_1d(f"{p}.ffn_norm.weight"))
-            lw.wgate_pw, lw.wgate_sc = self._upload_q4(reader, f"{p}.ffn_gate.weight")
-            lw.wup_pw, lw.wup_sc = self._upload_q4(reader, f"{p}.ffn_up.weight")
-            lw.wdown_pw, lw.wdown_sc = self._upload_q4(reader, f"{p}.ffn_down.weight")
+            lw.wgate_q4k, lw.wgate_pw, lw.wgate_sc = self._upload_mat(
+                reader, f"{p}.ffn_gate.weight", self.intermediate_size, self.hidden_size
+            )
+            lw.wup_q4k, lw.wup_pw, lw.wup_sc = self._upload_mat(
+                reader, f"{p}.ffn_up.weight", self.intermediate_size, self.hidden_size
+            )
+            lw.wdown_q4k, lw.wdown_pw, lw.wdown_sc = self._upload_mat(
+                reader, f"{p}.ffn_down.weight", self.hidden_size, self.intermediate_size
+            )
+
+        self.q4k_mode = 1 if self.q4k_bindings else 0
 
         q_dim = self.n_heads * self.head_dim
         kv_dim = self.n_kv_heads * self.head_dim
@@ -855,6 +1062,10 @@ class CudaModelRunner:
                 matvec_down_wpb=0,
                 gate_up_cand=-1,
             ),
+            ffn_act=self._malloc(self.intermediate_size * 4),
+            q4k_mode=self.q4k_mode,
+            q4k_rows_per_warp=4,
+            q4k_variant=0,
         )
         _check_cuda(self.lib.lev_cuda_sync(), "init_sync")
         self.create_session(self.steps_per_launch)
@@ -901,6 +1112,80 @@ class CudaModelRunner:
     def _upload_q4(self, reader: GGUFReader, name: str) -> Tuple[int, int]:
         pw, sc, _, _ = reader.read_q4_packed(name, scales_f16=self.scales_f16)
         return self._upload(pw), self._upload(sc)
+
+    def _read_embed_or_head(
+        self, reader: GGUFReader, name: str
+    ) -> Tuple[np.ndarray, np.ndarray, int, int]:
+        """Read token_embd/output, with the labeled Q4_K requant fallback.
+
+        The embedding-lookup and lm_head kernels consume lev-Q4_0 weights
+        (`tok_emb_pw`/`tok_emb_sc`, `lm_head_pw`/`lm_head_sc`), so a Q4_K
+        `token_embd.weight`/`output.weight` cannot use the native
+        `q4k_matvec` path. It is dequantized with the cycle-5 GGML host
+        oracle and requantized to lev-Q4_0. The binding is appended to
+        `fallback_bindings` and `q4k_requant_bindings`, and the manifest
+        labels it `q4k_dequant_requant` (an accuracy approximation, not a
+        native Q4_K embedding/lm_head). Every other supported type keeps
+        `read_q4_packed`; `read_q4_packed` itself still refuses Q4_K.
+        """
+        info = reader.tensors[name]
+        if info.ggml_type == GGML_TYPE_Q4_K:
+            pw, sc, m, k = reader.read_q4k_dequant_to_lev_q4(
+                name, scales_f16=self.scales_f16
+            )
+            self.fallback_bindings.append((name, int(info.ggml_type)))
+            self.q4k_requant_bindings.append((name, int(m), int(k)))
+            print(
+                f"[q4km] {name} is Q4_K; the embedding/lm_head kernels are "
+                f"lev-Q4_0-only, so it takes the labeled Q4_K "
+                f"dequant->lev-Q4_0 requant fallback (approximation, "
+                f"[{m}x{k}])",
+                flush=True,
+            )
+            return pw, sc, m, k
+        return reader.read_q4_packed(name, scales_f16=self.scales_f16)
+
+    def _upload_mat(
+        self, reader: GGUFReader, name: str, m: int, k: int
+    ) -> Tuple[int, int, int]:
+        """Bind one 2D weight: native Q4_K blocks or the Q4_0/Q6_K path.
+
+        Returns (native_q4k_ptr, q4_pw_ptr, q4_sc_ptr). Exactly one path is
+        active: Q4_K goes to the cycle-5 q4k_matvec kernel as raw blocks and
+        is never requantized; every other supported type keeps the existing
+        lev-Q4_0 (or Q6_K->Q4_0) binding. A Q4_K tensor with native binding
+        disabled fails loudly.
+        """
+        info = reader.tensors[name]
+        binding = classify_weight_binding(info)
+        if binding == "unsupported":
+            raise NotImplementedError(
+                f"Weight {name} has unsupported ggml_type={info.ggml_type}; "
+                "the whole-model loader refuses it instead of silently "
+                "requantizing."
+            )
+        if binding == "q4k_native":
+            if not self.native_q4k:
+                raise NotImplementedError(
+                    f"Tensor {name} is Q4_K and native_q4k=False; the Q4_K_M "
+                    "reference-requant path is not implemented (it would "
+                    "silently requantize Q4_K)."
+                )
+            raw, rm, rk = reader.read_q4k_blocks(name)
+            if (rm, rk) != (int(m), int(k)):
+                raise ValueError(
+                    f"Q4_K tensor {name} is [{rm}x{rk}], expected [{m}x{k}]"
+                )
+            self.q4k_bindings.append((name, int(m), int(k)))
+            self.q4k_tensors.append(name)
+            return self._upload(raw), 0, 0
+        pw, sc, rm, rk = reader.read_q4_packed(name, scales_f16=self.scales_f16)
+        if (rm, rk) != (int(m), int(k)):
+            raise ValueError(
+                f"Weight {name} is [{rm}x{rk}], expected [{m}x{k}]"
+            )
+        self.fallback_bindings.append((name, int(info.ggml_type)))
+        return 0, self._upload(pw), self._upload(sc)
 
     def _upload_opt_f32(self, reader: GGUFReader, name: str) -> int:
         if name not in reader.tensors:
@@ -1234,6 +1519,13 @@ def qualify_kernels(
     and deterministic synthetic quantized activations. Every candidate is
     gated bitwise against the current kernel on the same device buffers, then
     timed with CUDA events. Returns the kernel section of the manifest.
+
+    Cycle 6: a native Q4_K weight is bound as raw ``block_q4_K`` bytes and has
+    no lev-Q4_0 packed pointers (ctypes reads the null ``c_void_p`` as
+    ``None``). The per-shape candidates here are lev-Q4_0-only, so a native
+    site is skipped and recorded under ``skipped`` instead of dereferencing a
+    null pointer; the cycle-5 ``q4k_matvec`` qualification covers that path.
+    A Q6_K/F16/F32 fallback site still has packed pointers and is qualified.
     """
     lib = runner.lib
     f16 = 1 if runner.scales_f16 else 0
@@ -1242,12 +1534,34 @@ def qualify_kernels(
     q_dim = runner.n_heads * runner.head_dim
     lw = runner.layers_arr[0]
     buckets: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
 
     matvec_sites = [
-        ("attn_output", int(lw.wo_pw), int(lw.wo_sc), D, q_dim),
-        ("ffn_down", int(lw.wdown_pw), int(lw.wdown_sc), D, I),
+        ("attn_output", getattr(lw, "wo_q4k", None), lw.wo_pw, lw.wo_sc, D, q_dim),
+        ("ffn_down", getattr(lw, "wdown_q4k", None), lw.wdown_pw, lw.wdown_sc, D, I),
     ]
-    for site, pw, sc, m, k in matvec_sites:
+    for site, q4k_ptr, pw, sc, m, k in matvec_sites:
+        if q4k_ptr is not None and int(q4k_ptr) != 0:
+            skipped.append(
+                {
+                    "op": "q4_matvec",
+                    "site": site,
+                    "m": m,
+                    "k": k,
+                    "reason": (
+                        "native Q4_K weight has no lev-Q4_0 packed pointers; "
+                        "handled by the q4k_matvec path"
+                    ),
+                }
+            )
+            print(
+                f"[kernel] q4_matvec {m}x{k} ({site}): skipped "
+                "(native Q4_K weight; no lev-Q4_0 packed pointers)",
+                flush=True,
+            )
+            continue
+        pw = int(pw or 0)
+        sc = int(sc or 0)
         ng = k // 32
         rng = np.random.default_rng(0xC0FFEE + m * 7919 + k)
         qxe = rng.integers(-(2**31), 2**31 - 1, size=ng * 4, dtype=np.int32)
@@ -1344,6 +1658,55 @@ def qualify_kernels(
             f"({len([c for c in cands if c['gate']['pass']])}/{len(cands)} gate-pass)",
             flush=True,
         )
+
+    def kernel_section() -> Dict[str, Any]:
+        return {
+            "schema": "lev-kernel-candidates-1",
+            "candidate_set": kernel_set_spec(),
+            "candidate_set_sha256": kernel_set_sha256(),
+            "gate": {
+                "oracle": "current kernel on the same device buffers",
+                "pass_rule": "bitwise-identical output buffers (float fallback tolerance stated below)",
+                "float_tolerance": MATVEC_REL_TOL,
+            },
+            "measurement": {
+                "reps": reps,
+                "inner_launches": inner,
+                "unit": "ms/launch",
+            },
+            "buckets": buckets,
+            "skipped": skipped,
+        }
+
+    # A fused gate/up candidate is lev-Q4_0-only and is dispatched only when
+    # the whole MLP is on the Q4_0 path (no native gate/up/down weight). If
+    # any of them is native Q4_K there are no packed pointers to feed the
+    # candidate, and lev_launch_q4k_matvec handles the MLP instead.
+    gate_up_native = any(
+        getattr(lw, name, None) is not None
+        and int(getattr(lw, name)) != 0
+        for name in ("wgate_q4k", "wup_q4k", "wdown_q4k")
+    )
+    if gate_up_native:
+        skipped.append(
+            {
+                "op": "q4_gate_up_swiglu",
+                "site": "ffn_gate_up",
+                "m": I,
+                "k": D,
+                "reason": (
+                    "native Q4_K gate/up/down weight has no lev-Q4_0 packed "
+                    "pointers; the fused gate/up candidate is not on the "
+                    "active path"
+                ),
+            }
+        )
+        print(
+            f"[kernel] q4_gate_up_swiglu {I}x{D}: skipped "
+            "(native Q4_K gate/up weight; no lev-Q4_0 packed pointers)",
+            flush=True,
+        )
+        return kernel_section()
 
     # --- fused gate/up/SwiGLU bucket --------------------------------------
     ng_d = D // 32
@@ -1477,31 +1840,29 @@ def qualify_kernels(
         flush=True,
     )
 
-    return {
-        "schema": "lev-kernel-candidates-1",
-        "candidate_set": kernel_set_spec(),
-        "candidate_set_sha256": kernel_set_sha256(),
-        "gate": {
-            "oracle": "current kernel on the same device buffers",
-            "pass_rule": "bitwise-identical output buffers (float fallback tolerance stated below)",
-            "float_tolerance": MATVEC_REL_TOL,
-        },
-        "measurement": {"reps": reps, "inner_launches": inner, "unit": "ms/launch"},
-        "buckets": buckets,
-    }
+    return kernel_section()
 
 
 def apply_kernel_sched(runner: CudaModelRunner, kernels: Dict[str, Any]) -> None:
-    """Copy the selected per-shape candidates into LevModelDesc.sched."""
-    by_site = {b["site"]: b["selected"] for b in kernels["buckets"]}
-    wo = by_site["attn_output"]
-    down = by_site["ffn_down"]
-    gu = by_site["ffn_gate_up"]
-    runner.desc.sched.matvec_wo_cand = int(wo["id"])
-    runner.desc.sched.matvec_wo_wpb = int(wo.get("wpb", 0))
-    runner.desc.sched.matvec_down_cand = int(down["id"])
-    runner.desc.sched.matvec_down_wpb = int(down.get("wpb", 0))
-    runner.desc.sched.gate_up_cand = int(gu["id"])
+    """Copy the selected per-shape candidates into LevModelDesc.sched.
+
+    Sites absent from ``buckets`` (cycle 6: native Q4_K weights, which have no
+    lev-Q4_0 packed pointers) keep the baseline schedule ``-1``. The per-shape
+    candidates are lev-Q4_0-only and are never applied to a native Q4_K site.
+    """
+    by_site = {b["site"]: b["selected"] for b in kernels.get("buckets", [])}
+    reset_kernel_sched(runner)
+    if "attn_output" in by_site:
+        wo = by_site["attn_output"]
+        runner.desc.sched.matvec_wo_cand = int(wo["id"])
+        runner.desc.sched.matvec_wo_wpb = int(wo.get("wpb", 0))
+    if "ffn_down" in by_site:
+        down = by_site["ffn_down"]
+        runner.desc.sched.matvec_down_cand = int(down["id"])
+        runner.desc.sched.matvec_down_wpb = int(down.get("wpb", 0))
+    if "ffn_gate_up" in by_site:
+        gu = by_site["ffn_gate_up"]
+        runner.desc.sched.gate_up_cand = int(gu["id"])
 
 
 def reset_kernel_sched(runner: CudaModelRunner) -> None:
@@ -1522,7 +1883,21 @@ def end_to_end_kernel_gate(
 
     Leaves the runner on the selected schedule if the gate passes, and on the
     baseline schedule if it fails (the manifest records the failure).
+
+    Cycle 6: when every per-shape site is a native Q4_K weight there is no
+    lev-Q4_0 schedule to gate; the baseline schedule is left in place and the
+    gate reports that it was skipped (not passed on device evidence).
     """
+    if not kernels.get("buckets"):
+        reset_kernel_sched(runner)
+        runner.create_session(1)
+        return {
+            "pass": True,
+            "tokens_match": True,
+            "logits_max_abs": 0.0,
+            "schedule_applied": False,
+            "skipped": "native Q4_K weights: no per-shape lev-Q4_0 buckets",
+        }
     reset_kernel_sched(runner)
     runner.create_session(1)
     next_tok, pos = prefill(runner, prompt_tokens)
@@ -1539,142 +1914,6 @@ def end_to_end_kernel_gate(
     return gate
 
 
-def qualify_steps(
-    runner: CudaModelRunner,
-    prompt_tokens: List[int],
-    n_tokens: int,
-    k_candidates: Tuple[int, ...] = K_CANDIDATES,
-    reps: int = 3,
-) -> List[Dict[str, Any]]:
-    """Measure every bounded K candidate on the real device, gated vs K=1."""
-    if any(k < 1 or k > LEV_MAX_STEPS for k in k_candidates):
-        raise ValueError(f"K candidates must be in [1, {LEV_MAX_STEPS}]: {k_candidates}")
-    if 1 not in k_candidates:
-        k_candidates = (1,) + tuple(k_candidates)
-    n_tokens = max(n_tokens, max(k_candidates))
-    for k in k_candidates:
-        if n_tokens % k != 0:
-            raise ValueError(f"qualification token count {n_tokens} is not a multiple of K={k}")
-
-    records: List[Dict[str, Any]] = []
-    ref_tokens: List[int] = []
-    ref_logits: Optional[np.ndarray] = None
-    for k in k_candidates:
-        if runner.steps_per_launch != k:
-            runner.create_session(k)
-        next_tok, pos = prefill(runner, prompt_tokens)
-        if k != 1:
-            # Capture and warm the K-step graph, then restore the prompt state
-            # with the same session. The warmup tokens are deterministic, so the
-            # restored prompt KV slots match what the timed run rewrites.
-            run_decode_k(runner, next_tok, pos, min(2 * k, n_tokens), reps=1)
-            next_tok, pos = prefill(runner, prompt_tokens)
-        res = run_decode_k(runner, next_tok, pos, n_tokens, reps=reps)
-        if k == 1:
-            ref_tokens = res["tokens"]
-            ref_logits = res["logits"]
-        rec = {
-            "k": k,
-            "calls": n_tokens // k,
-            "tokens": n_tokens,
-            "samples_s": [round(s, 6) for s in res["samples_s"]],
-            "median_s": round(res["median_s"], 6),
-            "tok_s": round(res["tok_s"], 2),
-            "gate": gate_vs_reference(res["tokens"], res["logits"], ref_tokens, ref_logits),
-            "output_head": decode_token_pieces(runner.reader, res["tokens"][:8]),
-        }
-        records.append(rec)
-        print(
-            f"[qualify] K={k}: {rec['tok_s']:.1f} tok/s "
-            f"median {rec['median_s'] * 1e3:.1f} ms for {n_tokens} tokens "
-            f"gate={'pass' if rec['gate']['pass'] else 'FAIL'} "
-            f"(tokens_match={rec['gate']['tokens_match']}, "
-            f"logits_max_abs={rec['gate']['logits_max_abs']})",
-            flush=True,
-        )
-    return records
-
-
-def build_manifest(
-    records: List[Dict[str, Any]],
-    selected_k: int,
-    identity: Dict[str, Any],
-    gpu_name: str,
-    arch: str,
-    prompt_tokens: List[int],
-    n_tokens: int,
-    kernels: Optional[Dict[str, Any]] = None,
-    kernel_e2e: Optional[Dict[str, Any]] = None,
-    batch_records: Optional[List[Dict[str, Any]]] = None,
-    selected_b: int = 1,
-    batch_single: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    baseline = next((r for r in records if r["k"] == 1), None)
-    selected = next((r for r in records if r["k"] == selected_k), None)
-    batch_records = batch_records or []
-    batch_selected = next((r for r in batch_records if r["b"] == selected_b), None)
-    return {
-        "schema": QUAL_SCHEMA,
-        "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "device": {"name": gpu_name, "arch": arch},
-        "model": identity["model"],
-        "source": identity["source"],
-        "kernel_set": {
-            "sha256": (kernels or {}).get("candidate_set_sha256", kernel_set_sha256()),
-            "spec": (kernels or {}).get("candidate_set", kernel_set_spec()),
-        },
-        "bucket": {
-            "name": "short-context",
-            "context_tokens_max": 128,
-            "prompt_tokens": len(prompt_tokens),
-        },
-        "measurement": {"tokens": n_tokens, "reps": len(records[0]["samples_s"]) if records else 0},
-        "kernels": kernels or {},
-        "kernel_end_to_end": kernel_e2e or {},
-        "kernel_schedule_applied": bool((kernel_e2e or {}).get("schedule_applied", False)),
-        "candidates": records,
-        "selected": {
-            "k": selected_k,
-            "tok_s": selected["tok_s"] if selected else None,
-            "median_s": selected["median_s"] if selected else None,
-            "b": selected_b,
-            "aggregate_tok_s": (batch_selected or {}).get("aggregate_tok_s"),
-            "per_seq_tok_s": (batch_selected or {}).get("per_seq_tok_s"),
-            "kernels": {
-                b["site"]: {
-                    "id": b["selected"]["id"],
-                    "r": b["selected"]["r"],
-                    "u": b["selected"]["u"],
-                    "wpb": b["selected"]["wpb"],
-                }
-                for b in (kernels or {}).get("buckets", [])
-            },
-        },
-        "baseline": {
-            "k": 1,
-            "tok_s": baseline["tok_s"] if baseline else None,
-        },
-        "batch": {
-            "op": BATCH_OP,
-            "candidates": batch_records,
-            "selected_b": selected_b,
-            "selected_aggregate_tok_s": (batch_selected or {}).get("aggregate_tok_s"),
-            "selected_per_seq_tok_s": (batch_selected or {}).get("per_seq_tok_s"),
-            "single_stream": batch_single or {},
-            "rival": {
-                "engine": "llama.cpp",
-                "single_decode_tok_s": LLAMA_CPP_BASELINE_TOKS,
-                "batched_aggregate": "measured separately (llama-bench -np); not part of this run",
-            },
-        },
-        "rival": {
-            "engine": "llama.cpp",
-            "decode_tok_s": LLAMA_CPP_BASELINE_TOKS,
-            "source": "issue #14, same GGUF, same Colab T4, 63-token decode",
-        },
-    }
-
-
 def manifest_identity_matches(
     manifest: Dict[str, Any], identity: Dict[str, Any]
 ) -> bool:
@@ -1688,6 +1927,10 @@ def manifest_identity_matches(
         and source.get("cuda_sha256") == identity["source"]["cuda_sha256"]
         and (manifest.get("device") or {}).get("arch") == identity["device"]["arch"]
         and (
+            "quant" not in model
+            or model.get("quant") == identity["model"].get("quant")
+        )
+        and (
             "kernel_set" not in identity
             or kernel_set.get("sha256") == identity["kernel_set"]["sha256"]
         )
@@ -1697,716 +1940,22 @@ def manifest_identity_matches(
 # Offline CPU self-test
 # ---------------------------------------------------------------------------
 def run_selftest() -> int:
-    print("[selftest] running offline checks...")
+    """Delegate to whole_model_selftest.py (keeps this file under 120 KB).
 
-    # 1. CUDA source sync check: the concatenated split modules vs the three
-    #    .cu parts (whole_model.cu + whole_model2.cu + whole_model3.cu).
-    if "__file__" in globals():
-        cu_a = Path(__file__).with_name("whole_model.cu")
-        cu_b = Path(__file__).with_name("whole_model2.cu")
-        cu_c = Path(__file__).with_name("whole_model3.cu")
-        if cu_a.exists() and cu_b.exists() and cu_c.exists():
-            disk_a = cu_a.read_text(encoding="utf-8")
-            disk_b = cu_b.read_text(encoding="utf-8")
-            disk_c = cu_c.read_text(encoding="utf-8")
-            assert CUDA_SRC_A == disk_a, (
-                "whole_model_cuda.py CUDA_SRC_A is out of sync with whole_model.cu"
-            )
-            assert CUDA_SRC_B == disk_b, (
-                "whole_model_cuda2.py CUDA_SRC_B is out of sync with "
-                "whole_model2.cu"
-            )
-            assert CUDA_SRC_C == disk_c, (
-                "whole_model_cuda3.py CUDA_SRC_C is out of sync with "
-                "whole_model3.cu"
-            )
-            assert CUDA_SRC == disk_a + disk_b + disk_c, (
-                "concatenated CUDA_SRC is out of sync with "
-                "whole_model.cu + whole_model2.cu + whole_model3.cu"
-            )
-            print(
-                "  [ok] whole_model_cuda.py + whole_model_cuda2.py + "
-                "whole_model_cuda3.py match whole_model.cu + whole_model2.cu "
-                "+ whole_model3.cu"
-            )
-
-    # 2. GGUF v3 binary roundtrip + Q4_0 nibble repack check
-    rng = np.random.default_rng(42)
-    m, k = 16, 64
-    num_groups = k // 32
-    scales_f16 = rng.uniform(0.01, 0.5, size=(m, num_groups)).astype(np.float16)
-    w_int = rng.integers(-8, 8, size=(m, num_groups, 32), dtype=np.int32)
-    u4 = (w_int + 8).astype(np.uint8)
-    # Pack in GGUF Q4_0 split-half order: low=0..15, high=16..31
-    gguf_qs = (u4[:, :, :16] | (u4[:, :, 16:] << 4)).astype(np.uint8)
-    gguf_blocks = np.concatenate(
-        [scales_f16.view(np.uint8).reshape(m, num_groups, 2), gguf_qs], axis=2
-    )
-    raw_q4 = gguf_blocks.tobytes()
-
-    # Build synthetic Q6_K tensor (8 x 512 = 16 blocks of 256 elems, 210 bytes each)
-    m6, k6 = 8, 512
-    n_q6_blocks = m6 * (k6 // 256)
-    q6_ql = rng.integers(0, 256, size=(n_q6_blocks, 128), dtype=np.uint8)
-    q6_qh = rng.integers(0, 256, size=(n_q6_blocks, 64), dtype=np.uint8)
-    q6_sc = rng.integers(-128, 128, size=(n_q6_blocks, 16), dtype=np.int8).view(np.uint8)
-    q6_d = rng.uniform(-0.25, 0.25, size=(n_q6_blocks, 1)).astype(np.float16).view(np.uint8)
-    raw_q6 = np.concatenate([q6_ql, q6_qh, q6_sc, q6_d], axis=1).tobytes()
-    assert len(raw_q6) == n_q6_blocks * 210
-
-    # Align second tensor offset to 32 bytes
-    q6_offset = ((len(raw_q4) + 31) // 32) * 32
-    q4_pad = b"\x00" * (q6_offset - len(raw_q4))
-
-    # Write a minimal GGUF v3 file with both Q4_0 and Q6_K tensors
-    with tempfile.NamedTemporaryFile(suffix=".gguf", delete=False) as tf:
-        tmp_gguf = Path(tf.name)
-        tf.write(GGUF_MAGIC)
-        tf.write(struct.pack("<IQQ", 3, 2, 2))  # version=3, n_tensors=2, n_kv=2
-        # KV 1: general.architecture = "qwen2"
-        k1, v1 = b"general.architecture", b"qwen2"
-        tf.write(struct.pack("<Q", len(k1)) + k1 + struct.pack("<IQ", GGUF_TYPE_STRING, len(v1)) + v1)
-        # KV 2: qwen2.block_count = 28
-        k2 = b"qwen2.block_count"
-        tf.write(struct.pack("<Q", len(k2)) + k2 + struct.pack("<II", GGUF_TYPE_UINT32, 28))
-        # Tensor 0: w [k, m] Q4_0 at offset 0
-        tname = b"test.weight"
-        tf.write(
-            struct.pack("<Q", len(tname))
-            + tname
-            + struct.pack("<IQQIQ", 2, k, m, GGML_TYPE_Q4_0, 0)
-        )
-        # Tensor 1: output.weight [k6, m6] Q6_K at q6_offset
-        tname6 = b"output.weight"
-        tf.write(
-            struct.pack("<Q", len(tname6))
-            + tname6
-            + struct.pack("<IQQIQ", 2, k6, m6, GGML_TYPE_Q6_K, q6_offset)
-        )
-        pad = (32 - (tf.tell() % 32)) % 32
-        tf.write(b"\x00" * pad)
-        tf.write(raw_q4)
-        tf.write(q4_pad)
-        tf.write(raw_q6)
-
+    In standalone single-file mode the module is fetched and executed in this
+    namespace, exactly like the other split-out modules.
+    """
     try:
-        reader = GGUFReader(tmp_gguf)
-        assert reader.meta["general.architecture"] == "qwen2"
-        assert reader.meta["qwen2.block_count"] == 28
-        pw, sc, rm, rk = reader.read_q4_packed("test.weight")
-        assert (rm, rk) == (m, k)
-        # Unpack Leviathan even/odd format and compare against original w_int * scale
-        even = (pw & 0x0F).astype(np.int32) - 8
-        odd = (pw >> 4).astype(np.int32) - 8
-        unpacked = np.empty((m, k), dtype=np.int32)
-        unpacked[:, 0::2] = even
-        unpacked[:, 1::2] = odd
-        assert np.array_equal(unpacked.reshape(m, num_groups, 32), w_int)
-        assert sc.dtype == np.float16
-        assert np.array_equal(sc.view(np.uint16), scales_f16.view(np.uint16))
-        pw_f32, sc_f32, _, _ = reader.read_q4_packed("test.weight", scales_f16=False)
-        assert np.array_equal(pw_f32, pw)
-        assert sc_f32.dtype == np.float32 and np.allclose(sc_f32, scales_f16.astype(np.float32), atol=0.0)
-        print("  [ok] GGUF v3 parser + Q4_0 split-half -> even/odd repack exact (fp16 & fp32 scales)")
-
-        # 2b. Q6_K dequantization bit-for-bit oracle check + repack to lev Q4
-        ref_q6 = np.empty((n_q6_blocks, 256), dtype=np.float32)
-        for bi in range(n_q6_blocks):
-            blk = raw_q6[bi * 210 : (bi + 1) * 210]
-            d_val = np.frombuffer(blk[208:210], dtype=np.float16)[0].astype(np.float32)
-            sc_vals = np.frombuffer(blk[192:208], dtype=np.int8).astype(np.float32)
-            for c in range(2):
-                ql_off = c * 64
-                qh_off = 128 + c * 32
-                sc_off = c * 8
-                base = c * 128
-                for l in range(32):
-                    isub = l // 16
-                    qh_b = blk[qh_off + l]
-                    q1 = ((blk[ql_off + l] & 0xF) | (((qh_b >> 0) & 3) << 4)) - 32
-                    q2 = ((blk[ql_off + 32 + l] & 0xF) | (((qh_b >> 2) & 3) << 4)) - 32
-                    q3 = ((blk[ql_off + l] >> 4) | (((qh_b >> 4) & 3) << 4)) - 32
-                    q4 = ((blk[ql_off + 32 + l] >> 4) | (((qh_b >> 6) & 3) << 4)) - 32
-                    ref_q6[bi, base + l] = d_val * sc_vals[sc_off + isub + 0] * np.float32(q1)
-                    ref_q6[bi, base + 32 + l] = d_val * sc_vals[sc_off + isub + 2] * np.float32(q2)
-                    ref_q6[bi, base + 64 + l] = d_val * sc_vals[sc_off + isub + 4] * np.float32(q3)
-                    ref_q6[bi, base + 96 + l] = d_val * sc_vals[sc_off + isub + 6] * np.float32(q4)
-        ref_q6 = ref_q6.reshape(m6, k6)
-        got_q6 = dequant_gguf_q6_k(reader.read_tensor_bytes("output.weight"), m6, k6)
-        assert np.array_equal(got_q6, ref_q6), (
-            f"Q6_K dequant mismatch: max_abs={np.max(np.abs(got_q6 - ref_q6))}"
+        from whole_model_selftest import run_selftest as _run
+    except ImportError:
+        _url = (
+            "https://raw.githubusercontent.com/dhihm/leviathan/main/"
+            "tools/cuda-prototype/whole_model_selftest.py"
         )
-        pw6, sc6, rm6, rk6 = reader.read_q4_packed("output.weight")
-        assert (rm6, rk6) == (m6, k6)
-        assert pw6.shape == (m6, k6 // 2) and sc6.shape == (m6, k6 // 32) and sc6.dtype == np.float16
-        pw6_small, sc6_small = repack_gguf_q6_k_to_lev(raw_q6, m6, k6, chunk_rows=3)
-        assert np.array_equal(pw6, pw6_small) and np.array_equal(sc6, sc6_small)
-        # Unpack repacked lev Q4 and check quantization error <= 0.5 * group scale
-        u6 = np.empty((m6, k6), dtype=np.float32)
-        u6[:, 0::2] = (pw6 & 0x0F).astype(np.int32) - 8
-        u6[:, 1::2] = (pw6 >> 4).astype(np.int32) - 8
-        sc6_f32 = sc6.astype(np.float32)
-        deq_lev = (u6.reshape(m6, k6 // 32, 32) * sc6_f32[:, :, None]).reshape(m6, k6)
-        err_per_grp = np.max(np.abs(deq_lev - ref_q6).reshape(m6, k6 // 32, 32), axis=2)
-        assert np.all(err_per_grp <= 0.501 * sc6_f32 + 1e-6), (
-            "Q6_K->levQ4 repack error exceeded 0.5*scale"
-        )
-        cos = float(
-            np.dot(deq_lev.ravel(), ref_q6.ravel())
-            / (np.linalg.norm(deq_lev) * np.linalg.norm(ref_q6) + 1e-12)
-        )
-        assert cos > 0.99, f"Q6_K->levQ4 cosine similarity too low: {cos}"
-        print(f"  [ok] Q6_K dequant exact + lev Q4 repack verified (cos={cos:.5f})")
-    finally:
-        tmp_gguf.unlink(missing_ok=True)
-
-    # 3. Reference math sanity (RMSNorm, NeoX RoPE, SwiGLU, online softmax)
-    x = rng.standard_normal(128).astype(np.float32)
-    w = rng.uniform(0.5, 1.5, size=128).astype(np.float32)
-    rms = x * (1.0 / np.sqrt(np.mean(x * x) + 1e-6)) * w
-    assert np.isfinite(rms).all()
-    g = rng.standard_normal(128).astype(np.float32)
-    u = rng.standard_normal(128).astype(np.float32)
-    swiglu = (g / (1.0 + np.exp(-g))) * u
-    assert np.isfinite(swiglu).all()
-    print("  [ok] RMSNorm / SwiGLU math checks passed")
-
-    # 4. Bounded K-step qualification: selection must reject failed gates
-    assert 1 <= max(K_CANDIDATES) <= LEV_MAX_STEPS
-    assert tuple(sorted(set(K_CANDIDATES))) == tuple(K_CANDIDATES), (
-        "K candidates must be unique and ascending"
-    )
-    fake = [
-        {
-            "k": 1, "tok_s": 150.0, "median_s": 0.40, "calls": 64, "tokens": 64,
-            "samples_s": [0.40], "output_head": "",
-            "gate": {"pass": True, "tokens_match": True, "logits_max_abs": 0.0, "logits_exact": True},
-        },
-        {
-            "k": 2, "tok_s": 168.0, "median_s": 0.35, "calls": 32, "tokens": 64,
-            "samples_s": [0.35], "output_head": "",
-            "gate": {"pass": True, "tokens_match": True, "logits_max_abs": 0.0, "logits_exact": True},
-        },
-        {
-            "k": 4, "tok_s": 184.0, "median_s": 0.32, "calls": 16, "tokens": 64,
-            "samples_s": [0.32], "output_head": "",
-            "gate": {"pass": True, "tokens_match": True, "logits_max_abs": 0.0, "logits_exact": True},
-        },
-        {
-            "k": 8, "tok_s": 205.0, "median_s": 0.28, "calls": 8, "tokens": 64,
-            "samples_s": [0.28], "output_head": "",
-            "gate": {"pass": False, "tokens_match": False, "logits_max_abs": 0.25, "logits_exact": False},
-        },
-    ]
-    assert select_k(fake) == 4, "selection must pick the fastest gate-passing candidate"
-    assert select_k([fake[3]]) == 1, "no passing candidate must fall back to K=1"
-    assert gate_vs_reference([1, 2, 3], None, [1, 2, 3], None)["pass"] is True
-    assert gate_vs_reference([1, 2, 4], None, [1, 2, 3], None)["pass"] is False
-    vec = np.array([1.0, 2.0, 3.0], dtype=np.float32)
-    assert gate_vs_reference([1], vec, [1], vec)["logits_exact"] is True
-    assert gate_vs_reference([1], vec, [1], vec + np.float32(1e-3))["pass"] is False
-
-    ident = {
-        "model": {"file": "model.gguf", "bytes": 123, "sha256": "a" * 64},
-        "source": {"cuda_sha256": "b" * 64},
-        "device": {"name": "Tesla T4", "arch": "sm_75"},
-    }
-    man = build_manifest(fake, 4, ident, "Tesla T4", "sm_75", [1, 2, 3], 64)
-    assert json.loads(json.dumps(man)) == man
-    assert manifest_identity_matches(man, ident)
-    stale = json.loads(json.dumps(ident))
-    stale["source"]["cuda_sha256"] = "c" * 64
-    assert not manifest_identity_matches(man, stale)
-    assert man["selected"]["k"] == 4 and man["baseline"]["k"] == 1
-
-    for sym in (
-        "lev_session_create_k",
-        "lev_session_step_k",
-        "advance_step_params",
-        "LEV_MAX_STEPS",
-    ):
-        assert sym in CUDA_SRC, f"embedded CUDA source is missing {sym}"
-    import re as _re
-
-    _m = _re.search(r"LEV_MAX_STEPS\s*=\s*(\d+)", CUDA_SRC)
-    assert _m and int(_m.group(1)) == LEV_MAX_STEPS, (
-        "CUDA LEV_MAX_STEPS must match the Python-side bound"
-    )
-    assert 64 % 8 == 0 and 64 // 8 == 8
-    print("  [ok] K-step qualification: gate rejects failed candidates; manifest identity roundtrip")
-
-    # 4c. Cycle 2 kernel candidates: bounded set, ids, gate, selection, manifest
-    assert QUAL_SCHEMA == "lev-qualification-4"
-    mcands = matvec_candidate_set()
-    gcands = gate_up_candidate_set()
-    assert mcands and gcands
-    for c in mcands:
-        assert c["r"] in (2, 4, 8, 16) and c["u"] in (1, 2, 4)
-        assert c["wpb"] in (2, 4, 8, 16)
-        assert c["r"] * c["u"] <= MAX_RU
-        assert 0 <= c["id"] < 12
-        assert kernel_candidate_id(c["r"], c["u"]) == c["id"]
-    assert len({(c["id"], c["wpb"]) for c in mcands}) == len(mcands)
-    mset = {(c["r"], c["u"], c["wpb"]) for c in mcands}
-    assert (4, 1, 2) in mset, "current small-M matvec baseline must be a candidate"
-    assert (8, 1, 8) in mset, "current large-M matvec baseline must be a candidate"
-    for c in gcands:
-        assert c["wpb"] == 32 // c["r"] and c["r"] * c["u"] <= MAX_RU
-    gset = {(c["r"], c["u"], c["wpb"]) for c in gcands}
-    assert (4, 1, 8) in gset, "current gate/up baseline must be a candidate"
-    assert len({c["id"] for c in gcands}) == len(gcands)
-
-    # The U-deep load unroll must traverse exactly the baseline per-lane order.
-    for u in (1, 2, 4):
-        for ng in (1, 31, 32, 33, 47, 48, 49, 64, 280):
-            for lane in range(32):
-                base_order = list(range(lane, ng, 32))
-                unrolled_order = []
-                for g0 in range(lane, ng, 32 * u):
-                    for j in range(u):
-                        g = g0 + 32 * j
-                        if g < ng:
-                            unrolled_order.append(g)
-                assert unrolled_order == base_order, (u, ng, lane)
-
-    # Float32 emulation of the same two loop structures: the unrolled
-    # accumulation order is bitwise identical, including the tail.
-    for u in (1, 2, 4):
-        for ng in (1, 3, 31, 32, 33, 48, 64, 280):
-            rng_u = np.random.default_rng(7000 + ng * 10 + u)
-            terms = rng_u.standard_normal(ng * 4, dtype=np.float32)
-            for lane in range(32):
-                acc_a = np.float32(0.0)
-                for g in range(lane, ng, 32):
-                    acc_a = np.float32(acc_a + terms[g])
-                acc_b = np.float32(0.0)
-                for g0 in range(lane, ng, 32 * u):
-                    for j in range(u):
-                        g = g0 + 32 * j
-                        if g < ng:
-                            acc_b = np.float32(acc_b + terms[g])
-                assert acc_a.tobytes() == acc_b.tobytes(), (u, ng, lane)
-
-    oracle_f = np.array([1.0, -2.5, 3.25], dtype=np.float32)
-    g = kernel_gate_result(oracle_f.copy(), oracle_f)
-    assert g["pass"] and g["bitwise"] and g["max_abs"] == 0.0
-    g = kernel_gate_result(oracle_f + np.float32(1e-7), oracle_f)
-    assert g["pass"] and not g["bitwise"]
-    assert not kernel_gate_result(oracle_f + np.float32(1e-3), oracle_f)["pass"]
-    ints = np.array([1, 2, 3], dtype=np.int32)
-    assert kernel_gate_result(ints, ints, require_exact=True)["pass"]
-    assert not kernel_gate_result(ints + 1, ints, require_exact=True)["pass"]
-    fl = np.array([1.0], dtype=np.float32)
-    assert not kernel_gate_result(fl + np.float32(1e-7), fl, require_exact=True)["pass"]
-
-    def _cand(cid: int, r: int, u: int, wpb: int, ms: float, ok: bool) -> Dict[str, Any]:
-        return {
-            "id": cid, "r": r, "u": u, "wpb": wpb, "median_ms": ms,
-            "gate": {"pass": ok},
-        }
-
-    baseline = _cand(-1, 4, 1, 2, 1.0, True)
-    picked = select_kernel_candidate(
-        [
-            _cand(0, 2, 1, 4, 0.9, True),
-            _cand(3, 4, 1, 4, 0.5, True),
-            _cand(5, 4, 4, 4, 0.4, False),
-        ],
-        baseline,
-    )
-    assert picked["id"] == 3 and picked["median_ms"] == 0.5
-    assert select_kernel_candidate([_cand(0, 2, 1, 4, 0.1, False)], baseline)["id"] == -1
-    slower = select_kernel_candidate([_cand(3, 4, 1, 4, 1.5, True)], baseline)
-    assert slower["id"] == -1 and slower["median_ms"] == 1.0, (
-        "a slower gate-passing candidate must not displace the baseline"
-    )
-
-    kernels = {
-        "schema": "lev-kernel-candidates-1",
-        "candidate_set": kernel_set_spec(),
-        "candidate_set_sha256": kernel_set_sha256(),
-        "measurement": {"reps": 3, "inner_launches": 20, "unit": "ms/launch"},
-        "buckets": [
-            {
-                "op": "q4_matvec", "site": "attn_output", "m": 1536, "k": 1536,
-                "baseline": {"id": -1, "r": 4, "u": 1, "wpb": 2, "median_ms": 1.0},
-                "candidates": [picked],
-                "selected": {"id": 3, "r": 4, "u": 1, "wpb": 4, "median_ms": 0.5},
-            },
-            {
-                "op": "q4_matvec", "site": "ffn_down", "m": 1536, "k": 8960,
-                "baseline": {"id": -1, "r": 4, "u": 1, "wpb": 2, "median_ms": 2.0},
-                "candidates": [picked],
-                "selected": {"id": -1, "r": 4, "u": 1, "wpb": 2, "median_ms": 2.0},
-            },
-            {
-                "op": "q4_gate_up_swiglu", "site": "ffn_gate_up", "m": 8960, "k": 1536,
-                "baseline": {"id": -1, "r": 4, "u": 1, "wpb": 8, "median_ms": 3.0},
-                "candidates": [picked],
-                "selected": {"id": 5, "r": 4, "u": 2, "wpb": 8, "median_ms": 2.5},
-            },
-        ],
-    }
-    e2e = {"pass": True, "tokens_match": True, "logits_max_abs": 0.0, "logits_exact": True}
-    ident2 = json.loads(json.dumps(ident))
-    ident2["kernel_set"] = {"sha256": kernel_set_sha256()}
-    man2 = build_manifest(fake, 4, ident2, "Tesla T4", "sm_75", [1, 2, 3], 64, kernels, e2e)
-    assert json.loads(json.dumps(man2)) == man2
-    assert manifest_identity_matches(man2, ident2)
-    assert man2["selected"]["kernels"]["attn_output"]["r"] == 4
-    assert man2["kernels"]["buckets"][2]["selected"]["u"] == 2
-    assert man2["kernel_set"]["sha256"] == kernel_set_sha256()
-    stale2 = json.loads(json.dumps(ident2))
-    stale2["kernel_set"]["sha256"] = "0" * 64
-    assert not manifest_identity_matches(man2, stale2)
-
-    assert LevModelDesc.sched.offset > LevModelDesc.v_cache.offset
-    assert [f[0] for f in LevKernelSched._fields_] == [
-        "matvec_wo_cand",
-        "matvec_wo_wpb",
-        "matvec_down_cand",
-        "matvec_down_wpb",
-        "gate_up_cand",
-    ]
-    for sym in (
-        "LevKernelSched",
-        "dp4a_rows_ru",
-        "dp4a_gate_up_swiglu_quant_ru",
-        "lev_q4_matvec_run",
-        "lev_q4_matvec_bench",
-        "lev_gate_up_run",
-        "lev_gate_up_bench",
-        "lev_cand_id",
-    ):
-        assert sym in CUDA_SRC, f"embedded CUDA source is missing {sym}"
-    import re as _re2
-
-    assert len(_re2.findall(r"LEV_DISPATCH_MATVEC\(\d+, \d+\)", CUDA_SRC)) == 12
-    assert len(_re2.findall(r"LEV_DISPATCH_GATE_UP\(\d+, \d+\)", CUDA_SRC)) == 12
-    print("  [ok] Cycle 2 kernel candidates: bounded set, bit-exact gate, selection, manifest")
-
-    # 4c2. Cycle 3 batched-decode symbols: every batched kernel, dispatcher
-    # (4 B values x 2 scale layouts) and session entry point must be present.
-    for sym in (
-        "lev_dot_rows_batch",
-        "lev_store_rows_batch",
-        "embed_q4_0_batch",
-        "rmsnorm_quant_f32_batch",
-        "dp4a_rows_batch",
-        "dp4a_qkv_batch",
-        "dp4a_gate_up_swiglu_quant_batch",
-        "dp4a_lm_head_argmax_batch",
-        "argmax_stage2_batch",
-        "rope_and_kv_store_batch",
-        "attn_decode_gqa_quant_batch",
-        "advance_step_params_batch",
-        "lev_batch_session_create_k",
-        "lev_batch_session_step_k",
-        "lev_batch_session_step",
-        "lev_batch_session_read_logits",
-        "lev_batch_session_import_kv",
-        "lev_batch_session_sync",
-        "lev_batch_session_destroy",
-    ):
-        assert sym in CUDA_SRC, f"embedded CUDA source is missing {sym}"
-    assert len(_re2.findall(r"LEV_DISPATCH_BATCH_MATVEC\(\d+, (?:true|false)\)", CUDA_SRC)) == 8
-    assert len(_re2.findall(r"LEV_DISPATCH_BATCH_QKV\(\d+, (?:true|false)\)", CUDA_SRC)) == 8
-    assert len(_re2.findall(r"LEV_DISPATCH_BATCH_GATE_UP\(\d+, (?:true|false)\)", CUDA_SRC)) == 8
-    assert len(_re2.findall(r"LEV_DISPATCH_BATCH_LM_HEAD\(\d+, (?:true|false)\)", CUDA_SRC)) == 8
-    print("  [ok] Cycle 3 batched-decode symbols and dispatch coverage")
-
-    # 4d. Cycle 2 kernel qualification flow on a fake lib: the bad candidate is
-    # rejected by the gate, the baseline is timed, and the fastest survivor is
-    # selected per bucket without touching the GPU.
-    class _FakeQualLayer:
-        wo_pw, wo_sc = 101, 102
-        wdown_pw, wdown_sc = 103, 104
-        wgate_pw, wgate_sc = 105, 106
-        wup_pw, wup_sc = 107, 108
-
-    class _FakeQualLib:
-        def __init__(self, runner: Any, bad_matvec_id: int, bad_gate_up_id: int) -> None:
-            self.r = runner
-            self.bad_matvec_id = bad_matvec_id
-            self.bad_gate_up_id = bad_gate_up_id
-            self.run_calls: List[Tuple[str, int]] = []
-
-        def lev_cuda_memset(self, ptr: int, value: int, nbytes: int) -> int:
-            self.r.mem[int(ptr)][:] = 0
-            return 0
-
-        def lev_q4_matvec_run(self, cand, wpb, pw, sc, qxe, qxo, sx, sumq, bias,
-                              y, m, k, add_to_y, f16) -> int:
-            self.run_calls.append(("matvec", int(cand)))
-            arr = self.r.mem[int(y)].view(np.float32)
-            arr[:] = 1.0 if int(cand) == self.bad_matvec_id else 0.0
-            return 0
-
-        def lev_q4_matvec_bench(self, cand, wpb, pw, sc, qxe, qxo, sx, sumq, bias,
-                                y, m, k, add_to_y, f16, reps, out_ms) -> int:
-            per_launch = 2.0 if int(cand) < 0 else (
-                9.0 if int(cand) == self.bad_matvec_id else 1.0
-            )
-            out_ms[0] = per_launch * reps
-            return 0
-
-        def lev_gate_up_run(self, cand, wg_pw, wg_sc, wu_pw, wu_sc, qxe, qxo,
-                            sx, sumq, qxe_o, qxo_o, sx_o, sumq_o, I, D, f16) -> int:
-            self.run_calls.append(("gate_up", int(cand)))
-            val = 1 if int(cand) == self.bad_gate_up_id else 0
-            self.r.mem[int(qxe_o)].view(np.int32)[:] = val
-            self.r.mem[int(qxo_o)].view(np.int32)[:] = val
-            self.r.mem[int(sx_o)].view(np.float32)[:] = float(val)
-            self.r.mem[int(sumq_o)].view(np.int32)[:] = val
-            return 0
-
-        def lev_gate_up_bench(self, cand, wg_pw, wg_sc, wu_pw, wu_sc, qxe, qxo,
-                              sx, sumq, qxe_o, qxo_o, sx_o, sumq_o, I, D, f16,
-                              reps, out_ms) -> int:
-            per_launch = 2.0 if int(cand) < 0 else (
-                9.0 if int(cand) == self.bad_gate_up_id else 1.0
-            )
-            out_ms[0] = per_launch * reps
-            return 0
-
-    class _FakeQualRunner:
-        def __init__(self) -> None:
-            self.hidden_size = 64
-            self.intermediate_size = 128
-            self.n_heads = 4
-            self.head_dim = 16
-            self.scales_f16 = True
-            self.layers_arr = [_FakeQualLayer()]
-            self.mem: Dict[int, np.ndarray] = {}
-            self._next = 1
-            self.lib = _FakeQualLib(self, bad_matvec_id=0, bad_gate_up_id=1)
-
-        def _malloc(self, nbytes: int) -> int:
-            ptr = self._next
-            self._next += 1
-            self.mem[ptr] = np.zeros(nbytes, dtype=np.uint8)
-            return ptr
-
-        def _upload(self, arr: np.ndarray) -> int:
-            ptr = self._next
-            self._next += 1
-            self.mem[ptr] = np.ascontiguousarray(arr).view(np.uint8).copy()
-            return ptr
-
-        def _download(self, ptr: int, nbytes: int, dtype: Any = np.uint8) -> np.ndarray:
-            raw = self.mem[int(ptr)]
-            out = np.empty(nbytes // np.dtype(dtype).itemsize, dtype=dtype)
-            out.view(np.uint8).reshape(-1)[:nbytes] = raw[:nbytes]
-            return out
-
-    fake_q = _FakeQualRunner()
-    kernels_q = qualify_kernels(fake_q, reps=2, inner=10)
-    assert json.loads(json.dumps(kernels_q)) == kernels_q
-    assert len(kernels_q["buckets"]) == 3
-    for b in kernels_q["buckets"]:
-        bad_id = 0 if b["op"] == "q4_matvec" else 1
-        bad = next(c for c in b["candidates"] if c["id"] == bad_id)
-        assert not bad["gate"]["pass"], bad
-        assert bad["median_ms"] is None
-        assert b["selected"]["id"] != bad_id
-        assert abs(b["selected"]["median_ms"] - 1.0) < 1e-12
-        assert b["baseline"]["median_ms"] == 2.0
-    assert ("matvec", -1) in fake_q.lib.run_calls
-    assert ("gate_up", -1) in fake_q.lib.run_calls
-    print("  [ok] Cycle 2 kernel qualification flow on a fake lib (gate, timing, selection)")
-
-    # 5. Fake-runner qualification flow: session K switching and gate plumbing
-    class _FakeReader:
-        meta: Dict[str, Any] = {}
-
-    class _FakeRunner:
-        def __init__(self) -> None:
-            self.steps_per_launch = 0
-            self.reader = _FakeReader()
-            self.sessions: List[int] = []
-
-        def create_session(self, steps_per_launch: int = 1) -> None:
-            self.steps_per_launch = int(steps_per_launch)
-            self.sessions.append(int(steps_per_launch))
-
-        def step(self, token_id: int, pos: int, compute_logits: bool = True) -> int:
-            return (int(token_id) * 3 + 1) % 1000
-
-        def step_k(self, token_id: int, pos: int) -> List[int]:
-            return [(int(token_id) + i + 1) % 1000 for i in range(self.steps_per_launch)]
-
-        def read_logits(self) -> np.ndarray:
-            return np.array([1.0, 2.0, 3.0], dtype=np.float32)
-
-    fake_runner = _FakeRunner()
-    flow = qualify_steps(fake_runner, [1, 2, 3], n_tokens=8, k_candidates=(1, 2, 4), reps=1)
-    assert all(r["gate"]["pass"] for r in flow), flow
-    assert fake_runner.sessions == [1, 2, 4], fake_runner.sessions
-    assert select_k(flow) in (1, 2, 4)
-    print("  [ok] K-step qualification flow on a fake runner (session switching + gate plumbing)")
-
-    # 5b. Cycle 3 batched decode: bounded B set, per-sequence gate, selection,
-    # manifest roundtrip and a fake-runner qualification flow.
-    assert 1 in B_CANDIDATES, "B=1 must be a candidate (batch-path baseline)"
-    assert all(1 <= bb <= LEV_MAX_BATCH for bb in B_CANDIDATES), B_CANDIDATES
-    assert tuple(sorted(set(B_CANDIDATES))) == tuple(B_CANDIDATES), B_CANDIDATES
-    _bm = _re.search(r"LEV_MAX_BATCH\s*=\s*(\d+)", CUDA_SRC)
-    assert _bm and int(_bm.group(1)) == LEV_MAX_BATCH, (
-        "CUDA LEV_MAX_BATCH must match the Python-side bound"
-    )
-    prompts_b = batch_prompt_set(DEFAULT_PROMPT_TOKENS, 4, vocab_size=151936)
-    assert len(prompts_b) == 4 and len({tuple(p) for p in prompts_b}) == 4
-    assert all(len(p) == len(DEFAULT_PROMPT_TOKENS) for p in prompts_b)
-    assert prompts_b[0] == list(DEFAULT_PROMPT_TOKENS)
-    assert all(0 <= t < 151936 for p in prompts_b for t in p)
-    assert batch_prompt_set([7], 1, 100) == [[7]]
-
-    g_ok = batch_gate_result([[1, 2], [3, 4]], [[1, 2], [3, 4]])
-    assert g_ok["pass"] and g_ok["all_tokens_match"] and g_ok["logits_max_abs"] is None
-    g_bad = batch_gate_result([[1, 2], [3, 5]], [[1, 2], [3, 4]])
-    assert not g_bad["pass"] and not g_bad["all_tokens_match"]
-    assert [e["tokens_match"] for e in g_bad["per_sequence"]] == [True, False]
-    v = np.array([1.0, 2.0], dtype=np.float32)
-    assert batch_gate_result([[1]], [[1]], [v], [v])["pass"]
-    assert batch_gate_result([[1]], [[1]], [v], [v + np.float32(1e-3)])["pass"] is False
-    fake_batch = [
-        {"b": 1, "aggregate_tok_s": 100.0, "gate": {"pass": True}},
-        {"b": 2, "aggregate_tok_s": 300.0, "gate": {"pass": True}},
-        {"b": 4, "aggregate_tok_s": 900.0, "gate": {"pass": False}},
-    ]
-    assert select_batch(fake_batch) == 2, "selection must skip a failed gate"
-    assert select_batch([fake_batch[2]]) == 1, "no passing candidate must fall back to B=1"
-    man_b = build_manifest(
-        [{"k": 1, "tok_s": 180.0, "median_s": 0.1, "samples_s": [0.1]}],
-        1, ident, "Tesla T4", "sm_75", DEFAULT_PROMPT_TOKENS, 64,
-        batch_records=fake_batch, selected_b=2,
-        batch_single={"per_seq_tok_s": [180.0, 179.0], "sequential_aggregate_tok_s": 360.0},
-    )
-    man_b["prefill"] = {
-        "op": PREFILL_OP,
-        "candidates": [
-            {"m": 16, "length": 64, "tok_s": 500.0, "gate": {"pass": True}},
-            {"m": 32, "length": 64, "tok_s": 900.0, "gate": {"pass": True}},
-        ],
-        "lengths": [64],
-        "selected_m": 32,
-    }
-    assert json.loads(json.dumps(man_b)) == man_b
-    assert man_b["prefill"]["selected_m"] == 32
-    assert man_b["prefill"]["op"] == PREFILL_OP
-    assert man_b["batch"]["selected_b"] == 2
-    assert man_b["batch"]["selected_aggregate_tok_s"] == 300.0
-    assert man_b["selected"]["b"] == 2 and man_b["selected"]["aggregate_tok_s"] == 300.0
-    assert man_b["batch"]["rival"]["single_decode_tok_s"] == LLAMA_CPP_BASELINE_TOKS
-    assert manifest_identity_matches(man_b, ident)
-    print("  [ok] Cycle 3 batched decode: bounded B set, per-sequence gate, selection, manifest")
-
-    # 5c. Batched qualification flow on a fake runner: per-sequence tokens are
-    # compared against the single-stream reference, and a corrupted sequence
-    # rejects the whole candidate.
-    class _FakeBatchRunner:
-        def __init__(self, bad_b: Optional[int] = None) -> None:
-            self.vocab_size = 1000
-            self.reader = _FakeReader()
-            self.sessions: List[int] = []
-            self.batch_B = 0
-            self.batch_K = 1
-            self.bad_b = bad_b
-            # Model the real single-session KV: it holds only the most
-            # recently prefilled prompt, identified here by its final token.
-            self.single_kv_final_token: Optional[int] = None
-            self.imports: List[Tuple[int, Optional[int]]] = []
-
-        def create_session(self, steps_per_launch: int = 1) -> None:
-            self.steps_per_launch = int(steps_per_launch)
-            self.sessions.append(int(steps_per_launch))
-
-        def step(self, token_id: int, pos: int, compute_logits: bool = True) -> int:
-            if compute_logits:
-                self.single_kv_final_token = int(token_id)
-            return (int(token_id) * 3 + 1) % 1000
-
-        def step_k(self, token_id: int, pos: int) -> List[int]:
-            return [(int(token_id) + i + 1) % 1000 for i in range(self.steps_per_launch)]
-
-        def read_logits(self) -> np.ndarray:
-            return np.array([1.0, 2.0, 3.0], dtype=np.float32)
-
-        def create_batch_session(self, batch_size: int, steps_per_launch: int = 1) -> None:
-            self.batch_B = int(batch_size)
-            self.batch_K = int(steps_per_launch)
-
-        def close_batch_session(self) -> None:
-            self.batch_B = 0
-
-        def batch_import_kv(self, seq_idx: int, n_tokens: int) -> None:
-            self.imports.append((int(seq_idx), self.single_kv_final_token))
-
-        def batch_step_k(self, tokens: List[int], pos: List[int]) -> List[int]:
-            b = self.batch_B
-            k = self.batch_K
-            out: List[int] = []
-            for i in range(k):
-                for j in range(b):
-                    t = (int(tokens[j]) + i + 1) % 1000
-                    if self.bad_b == b and j == 1:
-                        t = (t + 1) % 1000
-                    out.append(t)
-            return out
-
-        def batch_read_logits(self, seq_idx: int) -> np.ndarray:
-            return np.array([1.0, 2.0, 3.0], dtype=np.float32)
-
-    fake_b = _FakeBatchRunner()
-    recs_b, single_b = qualify_batch(
-        fake_b, [10, 11, 12], n_tokens=4, b_candidates=(1, 2), k=1, reps=1
-    )
-    assert all(r["gate"]["pass"] for r in recs_b), recs_b
-    # The fake runner does no real work, so its wall-clock tok/s is noise:
-    # selection semantics are covered deterministically by fake_batch above.
-    assert select_batch(recs_b) in (1, 2), recs_b
-    # Regression (2026-12-15 T4): reset must re-prefill each slot. Prompts are
-    # [10,11,12] and [10,11,13]; every import into slot b must copy that
-    # slot's own prompt KV, never the last-prefilled prompt's.
-    assert fake_b.imports, "batched qualification must import prompt KV"
-    for seq_idx, final_token in fake_b.imports:
-        assert final_token == 12 + seq_idx, fake_b.imports
-    assert single_b["sequential_aggregate_tok_s"] > 0
-    assert len(single_b["per_seq_tok_s"]) == 2
-
-    fake_bad = _FakeBatchRunner(bad_b=2)
-    recs_bad, _ = qualify_batch(
-        fake_bad, [10, 11, 12], n_tokens=4, b_candidates=(1, 2), k=1, reps=1
-    )
-    assert recs_bad[0]["gate"]["pass"], recs_bad[0]
-    assert not recs_bad[1]["gate"]["pass"], recs_bad[1]
-    assert [e["tokens_match"] for e in recs_bad[1]["gate"]["per_sequence"]] == [True, False]
-    assert select_batch(recs_bad) == 1
-    print("  [ok] Cycle 3 batched qualification flow on a fake runner (gate + selection)")
-
-    # 5d. Cycle 4 chunked prefill: bounded M set, prompt-end logits gate
-    #     (exact bitwise, else stated tolerance), measured selection, manifest
-    #     section and a fake-backend qualification flow.
-    _pm = _re.search(r"LEV_MAX_CHUNK\s*=\s*(\d+)", CUDA_SRC)
-    assert _pm and int(_pm.group(1)) == LEV_MAX_CHUNK, (
-        "CUDA LEV_MAX_CHUNK must match the Python-side bound"
-    )
-    for sym in (
-        "lev_prefill_create",
-        "lev_prefill_run",
-        "lev_prefill_run_chunk",
-        "lev_prefill_read_logits",
-        "lev_prefill_bench_samples",
-        "dp4a_gemm_rows",
-        "attn_prefill_chunk_quant",
-        "rope_and_kv_store_rows",
-        "swiglu_quant_f32_rows",
-    ):
-        assert sym in CUDA_SRC, f"cycle-4 symbol missing from CUDA source: {sym}"
-    prefill_selftest()
-
-    print("[selftest] PASS")
-    return 0
+        print(f"[selftest-src] fetching {_url}", flush=True)
+        exec(urllib.request.urlopen(_url, timeout=30).read().decode("utf-8"), globals())
+        _run = globals()["run_selftest"]
+    return _run()
 
 
 # ---------------------------------------------------------------------------
@@ -2415,9 +1964,19 @@ def run_selftest() -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Leviathan CUDA whole-model decode prototype")
     ap.add_argument("--selftest", action="store_true", help="Run offline CPU self-test")
-    ap.add_argument("--gguf", type=str, default=None, help="Path to local Q4_0 GGUF file")
+    ap.add_argument("--gguf", type=str, default=None, help="Path to local Q4_0/Q4_K_M GGUF file")
     ap.add_argument("--repo", type=str, default=DEFAULT_HF_REPO, help="HF repo for GGUF download")
-    ap.add_argument("--file", type=str, default=DEFAULT_HF_FILE, help="GGUF filename in HF repo")
+    ap.add_argument("--file", type=str, default=None, help="GGUF filename in HF repo")
+    ap.add_argument(
+        "--quant", type=str,
+        default=os.environ.get("LEV_QUANT", "q4_0"),
+        choices=("q4_0", "q4_k_m"),
+        help=(
+            "Model quant for the default HF file (default q4_0; q4_k_m "
+            "binds Q4_K natively, with a labeled dequant->lev-Q4_0 fallback "
+            "for a Q4_K token_embd/output)"
+        ),
+    )
     ap.add_argument("--cache-dir", type=str, default="/tmp/lev_gguf_cache", help="GGUF cache dir")
     ap.add_argument("--arch", type=str, default=None, help="CUDA sm arch (e.g. sm_75)")
     ap.add_argument("--tokens", type=str, default=None, help="Comma-separated prompt token IDs")
@@ -2511,7 +2070,11 @@ def main() -> int:
         default=os.environ.get("LEV_NO_PREFILL_QUALIFY") == "1",
         help="Skip the chunked-prefill qualification",
     )
+    add_q4k_args(ap)
     args = ap.parse_known_args()[0]
+    quant = str(args.quant).lower()
+    if args.file is None:
+        args.file = QUANT_FILES[quant]
 
     if args.selftest:
         return run_selftest()
@@ -2538,6 +2101,7 @@ def main() -> int:
     )
     if not prefill_lengths or any(x < 1 for x in prefill_lengths):
         raise SystemExit(f"invalid prefill lengths: {prefill_lengths}")
+    q4k_shapes, q4k_r_candidates = parse_q4k_args(args)
 
     gguf_path = (
         Path(args.gguf)
@@ -2555,7 +2119,7 @@ def main() -> int:
     t0 = time.perf_counter()
     reader = GGUFReader(gguf_path)
     max_seq = args.max_seq
-    if not args.no_prefill_qualify:
+    if not args.no_prefill_qualify and quant != "q4_k_m":
         max_seq = max(max_seq, max(prefill_lengths) + 8)
     runner = CudaModelRunner(
         lib,
@@ -2570,6 +2134,18 @@ def main() -> int:
         f"in {time.perf_counter() - t0:.2f}s",
         flush=True,
     )
+    if runner.q4k_mode and quant != "q4_k_m":
+        print(
+            "[quant] Q4_K tensors detected in the GGUF; recording "
+            "quant=q4_k_m for this run",
+            flush=True,
+        )
+        quant = "q4_k_m"
+    if not runner.q4k_mode and quant == "q4_k_m":
+        raise SystemExit(
+            "--quant q4_k_m was selected but the GGUF has no Q4_K tensors; "
+            "refusing to mislabel a non-Q4_K_M run"
+        )
 
     prompt_tokens = (
         [int(x) for x in args.tokens.split(",") if x.strip()]
@@ -2584,6 +2160,7 @@ def main() -> int:
             "file": str(gguf_path),
             "bytes": gguf_path.stat().st_size,
             "sha256": sha256_file(gguf_path),
+            "quant": quant,
         },
         "source": {
             "cuda_sha256": hashlib.sha256(CUDA_SRC.encode("utf-8")).hexdigest(),
@@ -2599,17 +2176,25 @@ def main() -> int:
     if not args.no_qualify and not args.requalify and manifest_path.exists():
         try:
             loaded = json.loads(manifest_path.read_text())
-            has_kernel_buckets = bool((loaded.get("kernels") or {}).get("buckets"))
+            kernels_loaded = loaded.get("kernels") or {}
+            has_kernel_buckets = bool(kernels_loaded.get("buckets"))
+            # Cycle 6: a native-Q4_K model may legitimately have no per-shape
+            # lev-Q4_0 buckets, only skipped sites. Such a manifest is still
+            # reusable for the same model/quant/kernel set.
+            has_kernel_skips = bool(kernels_loaded.get("skipped"))
             has_batch = bool((loaded.get("batch") or {}).get("candidates"))
+            # Q4_K_M: batched decode is Q4_0-only and is skipped, so its
+            # manifest legitimately has no batch candidates.
+            allow_no_batch = args.no_batch_qualify or runner.q4k_mode
             if manifest_identity_matches(loaded, identity) and (
-                args.no_kernel_qualify or has_kernel_buckets
-            ) and (args.no_batch_qualify or has_batch):
+                args.no_kernel_qualify or has_kernel_buckets or has_kernel_skips
+            ) and (allow_no_batch or has_batch):
                 manifest = loaded
                 print(
                     f"[qualify] reusing manifest {manifest_path} "
                     f"(selected K={manifest['selected']['k']}, "
                     f"selected B={manifest['selected'].get('b', 1)}, "
-                    f"{len((manifest.get('kernels') or {}).get('buckets', []))} kernel buckets, "
+                    f"{len(kernels_loaded.get('buckets', []))} kernel buckets, "
                     f"{len((manifest.get('batch') or {}).get('candidates', []))} batch candidates)",
                     flush=True,
                 )
@@ -2620,6 +2205,9 @@ def main() -> int:
 
     prefill_section: Optional[Dict[str, Any]] = None
     selected_prefill_m = 0
+    q4k_section: Optional[Dict[str, Any]] = None
+    q4km_section: Optional[Dict[str, Any]] = None
+    q4km_weight_gate_result: Optional[Dict[str, Any]] = None
     records: List[Dict[str, Any]] = []
     kernels: Optional[Dict[str, Any]] = None
     kernel_e2e: Optional[Dict[str, Any]] = None
@@ -2643,6 +2231,9 @@ def main() -> int:
         if manifest is not None and manifest.get("prefill"):
             prefill_section = manifest["prefill"]
             selected_prefill_m = int(prefill_section.get("selected_m") or 0)
+        if manifest is not None and manifest.get("q4k"):
+            q4k_section = manifest["q4k"]
+        q4km_section = (manifest or {}).get("q4k_whole_model")
         print(f"[qualify] forced K={selected_k}", flush=True)
     elif manifest is not None:
         selected_k = int(manifest["selected"]["k"])
@@ -2655,6 +2246,9 @@ def main() -> int:
         if manifest.get("prefill"):
             prefill_section = manifest["prefill"]
             selected_prefill_m = int(prefill_section.get("selected_m") or 0)
+        if manifest.get("q4k"):
+            q4k_section = manifest["q4k"]
+        q4km_section = manifest.get("q4k_whole_model")
         if (manifest.get("kernels") or {}).get("buckets") and e2e.get("pass"):
             kernels = manifest["kernels"]
             kernel_e2e = e2e
@@ -2671,43 +2265,92 @@ def main() -> int:
     else:
         if not args.no_kernel_qualify:
             kernels = qualify_kernels(runner, args.kernel_reps, args.kernel_inner)
-            kernel_e2e = end_to_end_kernel_gate(
-                runner, kernels, prompt_tokens,
-                n_tokens=max(1, min(8, args.qualify_tokens)),
-            )
-            print(
-                f"[kernel] end-to-end gate: "
-                f"{'pass' if kernel_e2e['pass'] else 'FAIL'} "
-                f"(tokens_match={kernel_e2e['tokens_match']}, "
-                f"logits_max_abs={kernel_e2e['logits_max_abs']})",
-                flush=True,
-            )
-            if not kernel_e2e["pass"]:
+            if kernels.get("buckets"):
+                kernel_e2e = end_to_end_kernel_gate(
+                    runner, kernels, prompt_tokens,
+                    n_tokens=max(1, min(8, args.qualify_tokens)),
+                )
                 print(
-                    "[kernel] end-to-end gate failed; reverting to the current kernels",
+                    f"[kernel] end-to-end gate: "
+                    f"{'pass' if kernel_e2e['pass'] else 'FAIL'} "
+                    f"(tokens_match={kernel_e2e['tokens_match']}, "
+                    f"logits_max_abs={kernel_e2e['logits_max_abs']})",
+                    flush=True,
+                )
+                if not kernel_e2e["pass"]:
+                    print(
+                        "[kernel] end-to-end gate failed; reverting to the "
+                        "current kernels",
+                        flush=True,
+                    )
+            else:
+                print(
+                    "[kernel] end-to-end gate skipped: no per-shape "
+                    "lev-Q4_0 buckets (all sites are native Q4_K; "
+                    "q4k_matvec is qualified separately)",
                     flush=True,
                 )
         records = qualify_steps(
             runner, prompt_tokens, args.qualify_tokens, k_candidates, args.qualify_reps
         )
         selected_k = select_k(records)
-        if not args.no_batch_qualify:
+        if not args.no_batch_qualify and not runner.q4k_mode:
             batch_records, batch_single = qualify_batch(
                 runner, prompt_tokens, args.qualify_tokens,
                 b_candidates, selected_k, args.qualify_reps, runner.vocab_size,
             )
             selected_b = select_batch(batch_records)
-        if not args.no_prefill_qualify:
+        elif runner.q4k_mode:
+            print(
+                "[batch] skipped: Q4_K_M whole-model batched decode is "
+                "Q4_0-only; using the single-stream session",
+                flush=True,
+            )
+        if not args.no_prefill_qualify and not runner.q4k_mode:
             prefill_section = qualify_prefill(
                 runner, prompt_tokens, prefill_lengths, m_candidates,
                 reps=args.prefill_reps,
             )
             selected_prefill_m = int(prefill_section["selected_m"])
+        elif runner.q4k_mode:
+            print(
+                "[prefill] skipped: Q4_K_M chunked prefill is Q4_0-only; "
+                "using token-by-token decode-path prefill",
+                flush=True,
+            )
+        if not args.no_q4k_qualify:
+            q4k_section = qualify_q4k(
+                runner, q4k_shapes, q4k_r_candidates, reps=args.q4k_reps
+            )
+        if runner.q4k_mode:
+            _q4k_sel_variant = str(
+                (q4k_section or {}).get("selected_variant") or "fp32"
+            )
+            runner.desc.q4k_variant = 1 if _q4k_sel_variant == "dp4a" else 0
+            runner.desc.q4k_rows_per_warp = int(
+                (q4k_section or {}).get("selected_r") or 4
+            )
+            q4km_weight_gate_result = q4km_model_weight_gate(
+                runner, runner.desc.q4k_rows_per_warp,
+                variant=_q4k_sel_variant,
+            )
+            q4km_section = q4km_whole_model_section(
+                runner, quant, q4k_section,
+                weight_gate=q4km_weight_gate_result,
+            )
         manifest = build_manifest(
             records, selected_k, identity, gpu_name, arch, prompt_tokens,
             args.qualify_tokens, kernels, kernel_e2e,
             batch_records, selected_b, batch_single,
+            q4k=q4k_section,
         )
+        if q4km_section is not None:
+            manifest["q4k_whole_model"] = q4km_section
+            manifest["selected"]["q4km_r"] = q4km_section.get("sealed_r")
+            manifest["selected"]["q4km_variant"] = q4km_section.get(
+                "sealed_variant"
+            )
+            manifest["selected"]["quant"] = q4km_section.get("quant")
         if prefill_section is not None:
             manifest["prefill"] = prefill_section
             manifest["selected"]["prefill_m"] = selected_prefill_m
@@ -2719,6 +2362,12 @@ def main() -> int:
         print(f"[qualify] manifest -> {manifest_path}", flush=True)
 
     if kernels:
+        for b in kernels.get("skipped", []):
+            print(
+                f"[kernel] {b['op']} ({b['m']}x{b['k']}, {b['site']}): "
+                f"skipped ({b['reason']})",
+                flush=True,
+            )
         for b in kernels.get("buckets", []):
             sel = b["selected"]
             base = b["baseline"]
@@ -2744,6 +2393,101 @@ def main() -> int:
             f"lengths {prefill_section.get('lengths')})",
             flush=True,
         )
+    if q4k_section is not None:
+        sel_r = int(q4k_section.get("selected_r") or 0)
+        sel_v = str(q4k_section.get("selected_variant") or "fp32")
+        print(
+            f"[q4k] sealed selection: variant={sel_v} "
+            f"R={sel_r if sel_r else 'none'} "
+            f"({len(q4k_section.get('candidates', []))} candidates over "
+            f"{len(q4k_section.get('shapes', []))} shapes; op-level only; "
+            "whole-model Q4_K_M is recorded in q4k_whole_model)",
+            flush=True,
+        )
+
+    if runner.q4k_mode:
+        _q4k_sel_variant = str(
+            (q4k_section or {}).get("selected_variant") or "fp32"
+        )
+        if q4km_section is None or not (
+            q4km_section.get("weight_gate") or {}
+        ).get("pass"):
+            runner.desc.q4k_variant = (
+                1 if _q4k_sel_variant == "dp4a" else 0
+            )
+            runner.desc.q4k_rows_per_warp = int(
+                (q4k_section or {}).get("selected_r") or 4
+            )
+            if q4km_weight_gate_result is None:
+                q4km_weight_gate_result = q4km_model_weight_gate(
+                    runner, runner.desc.q4k_rows_per_warp,
+                    variant=_q4k_sel_variant,
+                )
+            q4km_section = q4km_whole_model_section(
+                runner, quant, q4k_section,
+                weight_gate=q4km_weight_gate_result,
+            )
+        else:
+            runner.desc.q4k_variant = (
+                1 if q4km_section.get("sealed_variant") == "dp4a" else 0
+            )
+            runner.desc.q4k_rows_per_warp = int(
+                q4km_section.get("sealed_r") or 4
+            )
+        fb = q4km_section.get("tensors", {}).get("fallback", {})
+        print(
+            f"[q4km] whole-model binding: {len(runner.q4k_bindings)} native "
+            f"Q4_K tensors, sealed variant="
+            f"{q4km_section.get('sealed_variant')} "
+            f"R={runner.desc.q4k_rows_per_warp}, fallback={fb}",
+            flush=True,
+        )
+        _rq = q4km_section.get("tensors", {}).get("q4k_dequant_requant") or []
+        if _rq:
+            print(
+                "[q4km] labeled fallback: Q4_K token_embd/output "
+                "dequant->lev-Q4_0 requant "
+                + ", ".join(
+                    f"{r['name']} [{r['m']}x{r['k']}]" for r in _rq
+                )
+                + " (approximation; not native Q4_K)",
+                flush=True,
+            )
+        if (
+            str((q4k_section or {}).get("selected_variant") or "fp32") != "fp32"
+            or int((q4k_section or {}).get("selected_r") or 4) != 4
+        ):
+            print(
+                "[q4km] note: the current q4k qualification selected "
+                f"variant={q4k_section.get('selected_variant')} "
+                f"R={q4k_section.get('selected_r')}; the cycle-5 T4 sealed "
+                "selection was fp32 R=4. The whole-model binding uses the "
+                "current selection; this is a requalification, not the "
+                "cycle-5 seal.",
+                flush=True,
+            )
+        if q4km_weight_gate_result is not None:
+            print(
+                f"[q4km] real-weight q4k_matvec gate: "
+                f"{'pass' if q4km_weight_gate_result['pass'] else 'FAIL'} "
+                f"({len(q4km_weight_gate_result['records'])} shapes)",
+                flush=True,
+            )
+            if not q4km_weight_gate_result["pass"]:
+                if manifest is None:
+                    manifest = {
+                        "schema": QUAL_SCHEMA,
+                        "model": identity["model"],
+                        "source": identity["source"],
+                        "device": identity["device"],
+                    }
+                manifest["q4k_whole_model"] = q4km_section
+                manifest_path.parent.mkdir(parents=True, exist_ok=True)
+                manifest_path.write_text(json.dumps(manifest, indent=2))
+                raise SystemExit(
+                    "[q4km] real-weight q4k_matvec gate FAILED; "
+                    "refusing to time the Q4_K_M path"
+                )
 
     base_rec = next((r for r in records if r["k"] == 1), None)
     sel_rec = next((r for r in records if r["k"] == selected_k), None)
@@ -2802,9 +2546,10 @@ def main() -> int:
     )
 
     # Parity gate (if reference logits or HF model provided)
+    ref_logits: Optional[np.ndarray] = None
     if args.ref_logits:
-        ref = np.load(args.ref_logits)
-        metrics = compare_logits(first_logits, ref)
+        ref_logits = np.load(args.ref_logits)
+        metrics = compare_logits(first_logits, ref_logits)
         print(f"[parity vs {args.ref_logits}] {json.dumps(metrics)}", flush=True)
     elif args.hf_ref:
         try:
@@ -2814,8 +2559,8 @@ def main() -> int:
             hf_model = AutoModelForCausalLM.from_pretrained(args.hf_ref, torch_dtype=torch.float16).eval()
             with torch.no_grad():
                 inp = torch.tensor([prompt_tokens], dtype=torch.long)
-                ref = hf_model(inp).logits[0, -1].float().numpy()
-            metrics = compare_logits(first_logits, ref)
+                ref_logits = hf_model(inp).logits[0, -1].float().numpy()
+            metrics = compare_logits(first_logits, ref_logits)
             print(f"[parity vs HF {args.hf_ref}] {json.dumps(metrics)}", flush=True)
         except Exception as exc:
             print(f"[parity] skipped HF ref ({exc})", flush=True)
@@ -2832,11 +2577,92 @@ def main() -> int:
 
     print(f"[decode] prompt: {decode_token_pieces(reader, prompt_tokens)!r}", flush=True)
     print(f"[decode] output: {decode_token_pieces(reader, generated)!r}", flush=True)
-    print(
-        f"[bench] {n_final} tokens in {elapsed:.3f}s -> {toks:.1f} tok/s "
-        f"(vs llama.cpp {LLAMA_CPP_BASELINE_TOKS} tok/s: {ratio:.2f}x)",
-        flush=True,
-    )
+    if runner.q4k_mode:
+        print(
+            f"[bench] {n_final} tokens in {elapsed:.3f}s -> {toks:.1f} tok/s "
+            "(Q4_K_M; llama.cpp Q4_K_M is not measured in this run)",
+            flush=True,
+        )
+    else:
+        print(
+            f"[bench] {n_final} tokens in {elapsed:.3f}s -> {toks:.1f} tok/s "
+            f"(vs llama.cpp {LLAMA_CPP_BASELINE_TOKS} tok/s: {ratio:.2f}x)",
+            flush=True,
+        )
+
+    # Cycle 6 Q4_K_M correctness gates. The token gate proves the greedy
+    # stream is well-formed (in-vocab, non-degenerate, decodable); it does
+    # not prove the answer is correct. The optional logits gate compares the
+    # prompt-end logits against an external stated reference (for example
+    # llama.cpp Q4_K_M on the same prompt) with a stated tolerance.
+    if runner.q4k_mode:
+        text = decode_token_pieces(reader, generated)
+        token_gate = q4km_token_stream_check(generated, runner.vocab_size, text)
+        logits_gate: Optional[Dict[str, Any]] = None
+        if ref_logits is not None:
+            logits_gate = q4km_logits_gate(first_logits, ref_logits)
+        if q4km_section is None:
+            q4km_section = q4km_whole_model_section(runner, quant, q4k_section)
+        q4km_section["token_gate"] = token_gate
+        q4km_section["logits_gate"] = logits_gate or {}
+        if not token_gate["pass"]:
+            q4km_section["status"] = "T4 measurement recorded; token gate FAILED"
+        elif logits_gate is not None and not logits_gate["pass"]:
+            q4km_section["status"] = "T4 measurement recorded; logits gate FAILED"
+        elif logits_gate is None:
+            q4km_section["status"] = (
+                "T4 measurement recorded; token gate passed; "
+                "optional logits gate skipped"
+            )
+        else:
+            q4km_section["status"] = (
+                "T4 measurement recorded; token and logits gates passed"
+            )
+        if manifest is None:
+            manifest = {
+                "schema": QUAL_SCHEMA,
+                "model": identity["model"],
+                "source": identity["source"],
+                "device": identity["device"],
+            }
+        manifest["q4k_whole_model"] = q4km_section
+        manifest.setdefault("selected", {})["q4km_r"] = q4km_section.get("sealed_r")
+        manifest.setdefault("selected", {})["q4km_variant"] = (
+            q4km_section.get("sealed_variant")
+        )
+        manifest["selected"]["quant"] = q4km_section.get("quant")
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(json.dumps(manifest, indent=2))
+        print(
+            f"[q4km] token-stream sanity: "
+            f"{'pass' if token_gate['pass'] else 'FAIL'} "
+            f"(tokens={token_gate['n_tokens']}, "
+            f"distinct={token_gate['distinct_tokens']}, "
+            f"printable={token_gate['printable_chars']})",
+            flush=True,
+        )
+        if logits_gate is not None:
+            print(
+                f"[q4km] logits gate vs reference: "
+                f"{'pass' if logits_gate['pass'] else 'FAIL'} "
+                f"(top1={logits_gate['top1_match']}, "
+                f"cos={logits_gate['cosine_sim']:.6f}, "
+                f"max_abs={logits_gate['max_abs_diff']:.6g})",
+                flush=True,
+            )
+        print("Q4KM_JSON_BEGIN", flush=True)
+        print(json.dumps(q4km_section, indent=2), flush=True)
+        print("Q4KM_JSON_END", flush=True)
+        if not token_gate["pass"]:
+            raise SystemExit(
+                "[q4km] token-stream sanity gate FAILED; the Q4_K_M decode "
+                "is not sane and the measurement must not be used"
+            )
+        if logits_gate is not None and not logits_gate["pass"]:
+            raise SystemExit(
+                "[q4km] stated-tolerance logits gate FAILED; the Q4_K_M "
+                "measurement must not be used"
+            )
 
     # Final batched decode with the selected B: the same prompt set as the
     # qualification, prefill imported into the batch KV slots, timed over one

@@ -1,0 +1,40 @@
+[selftest] running offline checks...
+  [ok] whole_model_cuda.py + whole_model_cuda2.py + whole_model_cuda3.py + whole_model_cuda4.py match whole_model.cu + whole_model2.cu + whole_model3.cu + whole_model4.cu
+  [ok] GGUF v3 parser + Q4_0 split-half -> even/odd repack exact (fp16 & fp32 scales)
+  [ok] Q6_K dequant exact + lev Q4 repack verified (cos=0.99684)
+  [ok] Q4_K (type 12) parser recognized; dequant exact vs GGML reference; whole-model load correctly rejected (slice 2)
+  [ok] RMSNorm / SwiGLU math checks passed
+  [ok] K-step qualification: gate rejects failed candidates; manifest identity roundtrip
+  [ok] Cycle 2 kernel candidates: bounded set, bit-exact gate, selection, manifest
+  [ok] Cycle 3 batched-decode symbols and dispatch coverage
+[kernel] q4_matvec 64x64 (attn_output): selected R=2 U=2 WPB=4 1000.0 us vs baseline 2000.0 us (25/28 gate-pass)
+[kernel] q4_matvec 64x128 (ffn_down): selected R=2 U=2 WPB=4 1000.0 us vs baseline 2000.0 us (25/28 gate-pass)
+[kernel] q4_gate_up_swiglu 128x64: selected R=2 U=1 WPB=16 1000.0 us vs baseline 2000.0 us (8/9 gate-pass)
+  [ok] Cycle 2 kernel qualification flow on a fake lib (gate, timing, selection)
+[qualify] K=1: 724834.8 tok/s median 0.0 ms for 8 tokens gate=pass (tokens_match=True, logits_max_abs=0.0)
+[qualify] K=2: 2398800.1 tok/s median 0.0 ms for 8 tokens gate=pass (tokens_match=True, logits_max_abs=0.0)
+[qualify] K=4: 3488879.4 tok/s median 0.0 ms for 8 tokens gate=pass (tokens_match=True, logits_max_abs=0.0)
+  [ok] K-step qualification flow on a fake runner (session switching + gate plumbing)
+  [ok] Cycle 3 batched decode: bounded B set, per-sequence gate, selection, manifest
+[batch] single-stream reference: 888888.9 tok/s sequential aggregate over 2 sequences, per-seq [720980.36, 1284109.42]
+[batch] B=1 K=1: aggregate 503651.4 tok/s (503651.4 tok/s per sequence) median 0.0 ms for 4 tokens gate=pass (all_tokens_match=True, logits_max_abs=0.0)
+[batch] B=2 K=1: aggregate 1098750.2 tok/s (549375.1 tok/s per sequence) median 0.0 ms for 8 tokens gate=pass (all_tokens_match=True, logits_max_abs=0.0)
+[batch] single-stream reference: 1142857.1 tok/s sequential aggregate over 2 sequences, per-seq [1128350.0, 1591090.03]
+[batch] B=1 K=1: aggregate 743770.9 tok/s (743770.9 tok/s per sequence) median 0.0 ms for 4 tokens gate=pass (all_tokens_match=True, logits_max_abs=0.0)
+[batch] B=2 K=1: aggregate 982559.5 tok/s (491279.8 tok/s per sequence) median 0.0 ms for 8 tokens gate=FAIL (all_tokens_match=False, logits_max_abs=0.0)
+  [ok] Cycle 3 batched qualification flow on a fake runner (gate + selection)
+[prefill] token-by-token 4 tokens: 648403.4 tok/s (median 0.0 ms)
+[prefill] M=16 4 tokens: 200.0 tok/s (0.00x token-by-token) gate=pass mode=exact logits_max_abs=0.000e+00
+[prefill] M=32 4 tokens: 400.0 tok/s (0.00x token-by-token) gate=pass mode=exact logits_max_abs=0.000e+00
+[prefill] selected M=32 (per length: {4: 32})
+[prefill] token-by-token 4 tokens: 937426.8 tok/s (median 0.0 ms)
+[prefill] M=16 4 tokens: 200.0 tok/s (0.00x token-by-token) gate=pass mode=exact logits_max_abs=0.000e+00
+[prefill] M=32 4 tokens: 400.0 tok/s (0.00x token-by-token) gate=pass mode=exact logits_max_abs=0.000e+00
+[prefill] M=64 4 tokens: 800.0 tok/s (0.00x token-by-token) gate=FAIL mode=failed logits_max_abs=5.000e-01
+[prefill] selected M=32 (per length: {4: 32})
+  [ok] Cycle 4 chunked prefill: bounded M set, logits gate, selection, manifest
+  [ok] Cycle 4 chunked prefill qualification flow on a fake backend (gate + selection)
+  [ok] Cycle 5 Q4_K dequant oracle: exact vs GGML reference loop, known scales, round-trips
+  [ok] Cycle 5 q4k_matvec: bounded R set, tolerance gate, selection, manifest
+  [ok] Cycle 5 q4k_matvec qualification flow on a fake backend (corrupted candidate rejected)
+[selftest] PASS

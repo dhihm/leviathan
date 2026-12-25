@@ -1,6 +1,11 @@
 # Cycle 4 evidence: chunked prefill
 
-Status: implementation complete and offline-verified; T4 measurement pending.
+Status: **measured on Colab T4 (2026-12-16)**. The gate passed exactly for
+all 9 candidates (3 lengths x 3 M values); selected M=64. Prefill at length
+512 is 523.34 tok/s vs 105.94 tok/s token-by-token (4.94x); at length 2048 it
+is 363.5 tok/s vs 39.46 tok/s (9.21x). Token-by-token prefill at length 64
+was 201.73 tok/s. llama.cpp prefill was **not** measured in this run; the
+rival comparison remains open.
 
 This directory is the evidence slot for backlog #4 in
 `docs/AUTONOMOUS_LOOP.md`: turning the prefill chunk size M into a bounded,
@@ -55,6 +60,26 @@ weight matrix in one pass instead of one decode step per token.
 - Chunked timing uses CUDA events around the whole prompt (all chunks + the
   final norm/LM head/argmax); the baseline uses the production Python path
   (wall clock, which is what the engine actually pays today).
+
+## Measured result (Colab T4, 2026-12-16)
+
+| length | token-by-token tok/s | chunked tok/s | speedup | gate |
+| :-- | --: | --: | --: | :-- |
+| 64 | 201.73 | not in the merged record | - | exact (all candidates) |
+| 512 | 105.94 | 523.34 | 4.94x | exact |
+| 2048 | 39.46 | 363.5 | 9.21x | exact |
+
+Selection: M=64, the fastest passing candidate in every length bucket; the
+prompt-end logits gate was `mode: exact` for all 9 candidates. The gain grows
+with prompt length, as expected for a weight pass amortized over a larger
+chunk; the 2048 bucket is still bounded by the chunk attention re-reading the
+KV cache per query row, which is the structural expectation stated in §12 of
+`docs/AUTONOMOUS_LOOP.md`.
+
+**Rival gap:** llama.cpp prefill (`llama-bench -p 64/512/2048`) was not run in
+this session. It must be measured on the same T4 and reported next to these
+numbers before any relative prefill claim is filed; it is not inferred from
+the decode number.
 
 ## Reproduce
 

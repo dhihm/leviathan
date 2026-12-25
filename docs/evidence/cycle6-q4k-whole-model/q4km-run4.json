@@ -1,0 +1,112 @@
+{
+  "op": "q4k_matvec",
+  "slice": 2,
+  "quant": "Q4_K_M",
+  "ggml_type": 12,
+  "sealed_r": 4,
+  "binding": "native raw block_q4_K in LevLayerWeights; fp32 activations; the cycle-5 q4k_matvec kernel dequantizes in-kernel",
+  "tensors": {
+    "q4k_native": 168,
+    "fallback": {
+      "Q4_K": 1,
+      "Q6_K": 28
+    },
+    "q4k_dequant_requant": [
+      {
+        "name": "token_embd.weight",
+        "m": 151936,
+        "k": 1536
+      }
+    ],
+    "fallback_note": "Q6_K/F16/F32 keep the dequant->requant Q4_0 path; native Q6_K is backlog #7, not this cycle. A Q4_K token_embd/output takes the labeled q4k_dequant_requant fallback (its embedding/lm_head kernels are lev-Q4_0-only), not native Q4_K"
+  },
+  "weight_gate": {
+    "pass": true,
+    "sealed_r": 4,
+    "oracle": "GGML Q4_K dequant to fp32, then float64 matvec",
+    "rule": "q4k_gate_result: max|y-ref| <= 1e-4 + 1e-4*max|ref|",
+    "records": [
+      {
+        "tensor": "blk.0.attn_k.weight",
+        "m": 256,
+        "k": 1536,
+        "r": 4,
+        "weight_bytes": 221184,
+        "gate": {
+          "pass": true,
+          "mode": "tolerance",
+          "exact": false,
+          "max_abs": 5.811452865600586e-07,
+          "max_rel": 1.348498776475941e-07,
+          "rtol": 0.0001,
+          "atol": 0.0001,
+          "cosine_sim": 0.9999999999999882
+        }
+      },
+      {
+        "tensor": "blk.0.attn_q.weight",
+        "m": 1536,
+        "k": 1536,
+        "r": 4,
+        "weight_bytes": 1327104,
+        "gate": {
+          "pass": true,
+          "mode": "tolerance",
+          "exact": false,
+          "max_abs": 1.3783574104309082e-06,
+          "max_rel": 2.664371132830924e-07,
+          "rtol": 0.0001,
+          "atol": 0.0001,
+          "cosine_sim": 0.9999999999999886
+        }
+      },
+      {
+        "tensor": "blk.2.ffn_down.weight",
+        "m": 1536,
+        "k": 8960,
+        "r": 4,
+        "weight_bytes": 7741440,
+        "gate": {
+          "pass": true,
+          "mode": "tolerance",
+          "exact": false,
+          "max_abs": 9.5367431640625e-07,
+          "max_rel": 2.4040383035422905e-07,
+          "rtol": 0.0001,
+          "atol": 0.0001,
+          "cosine_sim": 0.9999999999999523
+        }
+      },
+      {
+        "tensor": "blk.0.ffn_gate.weight",
+        "m": 8960,
+        "k": 1536,
+        "r": 4,
+        "weight_bytes": 7741440,
+        "gate": {
+          "pass": true,
+          "mode": "tolerance",
+          "exact": false,
+          "max_abs": 5.960464477539062e-07,
+          "max_rel": 1.816505084906354e-07,
+          "rtol": 0.0001,
+          "atol": 0.0001,
+          "cosine_sim": 0.99999999999999
+        }
+      }
+    ],
+    "scope": "real model bytes through the sealed kernel; one representative tensor per shape; not an end-to-end token or perplexity gate"
+  },
+  "token_gate": {
+    "pass": true,
+    "n_tokens": 65,
+    "distinct_tokens": 23,
+    "min_distinct": 4,
+    "all_in_vocab": true,
+    "printable_chars": 252,
+    "head": " Paris. The capital of France is also the capital of which country?\nThe capital of France is Paris. The capital of France is also the capital of France. There i"
+  },
+  "logits_gate": {},
+  "status": "T4 measurement recorded; token gate passed; optional logits gate skipped",
+  "scope": "whole-model Q4_K_M decode on the single-stream session; batched decode and chunked prefill are Q4_0-only and fall back to single-stream/token-by-token"
+}
